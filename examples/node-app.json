@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "settings": {
+    "paused": false,
+    "mergeEnabled": true,
+    "onFailure": "finish",
+    "fallbackPollMinutes": 15,
+    "historyLimit": 500,
+    "publicUrl": "http://localhost:8480"
+  },
+  "repos": [
+    {
+      "repo": "acme/shop",
+      "enabled": true,
+      "baseBranch": "main",
+      "merge": true,
+      "mergeMethod": "squash",
+      "doNotMergeLabel": "do-not-merge",
+      "postReport": true,
+      "env": {
+        "DATABASE_URL": "postgresql://reviewbot:reviewbot@testdb:5432/shop",
+        "SESSION_SECRET": "test-only-session-secret-at-least-32-characters",
+        "NODE_ENV": "test"
+      },
+      "stages": [
+        {
+          "id": "checks",
+          "name": "Checks",
+          "mode": "async",
+          "enabled": true,
+          "kind": "command",
+          "workspace": "shared",
+          "steps": [
+            { "name": "Install dependencies", "run": "npm ci --no-audit --no-fund", "timeoutMinutes": 15, "env": {} },
+            {
+              "name": "Reset the test database",
+              "run": "psql postgresql://reviewbot:reviewbot@testdb:5432/postgres -v ON_ERROR_STOP=1 -c 'DROP DATABASE IF EXISTS shop WITH (FORCE)' -c 'CREATE DATABASE shop'",
+              "timeoutMinutes": 2,
+              "env": {}
+            },
+            { "name": "Migrations", "run": "npm run db:migrate", "timeoutMinutes": 5, "env": {} },
+            { "name": "Seed", "run": "npm run db:seed", "timeoutMinutes": 5, "env": {} },
+            { "name": "Audit production dependencies", "run": "npm audit --omit=dev --audit-level=high", "timeoutMinutes": 3, "env": {} },
+            { "name": "Typecheck", "run": "npm run typecheck", "timeoutMinutes": 10, "env": {} },
+            { "name": "Lint", "run": "npm run lint -- --max-warnings 0", "timeoutMinutes": 10, "env": {} },
+            { "name": "Unit and integration tests", "run": "npm test", "timeoutMinutes": 20, "env": {} },
+            { "name": "Production build", "run": "npm run build", "timeoutMinutes": 20, "env": { "NODE_ENV": "production" } }
+          ]
+        },
+        {
+          "id": "review",
+          "name": "AI review",
+          "mode": "async",
+          "enabled": true,
+          "kind": "ai-review",
+          "provider": "",
+          "model": "",
+          "instructions": "Read the repository's own standards first when they exist: AGENTS.md, CLAUDE.md, CONTRIBUTING.md.\n\nLook for what automated checks miss:\n- correctness bugs, broken edge cases, data loss, race conditions;\n- security: authorization enforced server-side, input validation on every endpoint, no secrets, no stack traces to users;\n- database migrations and seeds that would fail or lose data;\n- half-implemented features, removed tests, docs not updated for changed behavior.",
+          "batchLines": 1500,
+          "skip": ["^package-lock\\.json$", "\\.snap$"],
+          "lockfileCheck": true,
+          "timeoutMinutes": 40
+        },
+        {
+          "id": "e2e",
+          "name": "End-to-end",
+          "mode": "sync",
+          "enabled": true,
+          "kind": "command",
+          "workspace": "shared",
+          "steps": [
+            { "name": "Reseed", "run": "npm run db:seed", "timeoutMinutes": 5, "env": {} },
+            { "name": "Playwright", "run": "npx playwright test", "timeoutMinutes": 60, "env": {} }
+          ]
+        }
+      ]
+    }
+  ]
+}

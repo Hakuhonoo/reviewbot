@@ -1,0 +1,12 @@
+{
+  "name": "reviewbot",
+  "description": "ReviewBot for Claude Code: its MCP server and a skill that knows how to run it.",
+  "owner": { "name": "Arendariuk Andrii", "url": "https://github.com/Hakuhonoo" },
+  "plugins": [
+    {
+      "name": "reviewbot",
+      "source": "./plugins/reviewbot",
+      "description": "Connects Claude Code to your ReviewBot server (queue, runs and logs, repositories and stages, AI providers, updates) and teaches it the common tasks."
+    }
+  ]
+}

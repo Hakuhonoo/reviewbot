@@ -1,0 +1,84 @@
+# ReviewBot deployment. Run from this folder:
+#   docker compose up -d
+# Secrets live in ./reviewbot.env (git-ignored, see reviewbot.env.example), never in the image.
+# State lives in named volumes and survives updates: reviewbot-data (config, password hash, MCP
+# token hashes, run history, logs), reviewbot-work (clones, caches; disposable), reviewbot-testdb,
+# reviewbot-updater (the files ReviewBot and the updater exchange: settings, requests, status, log).
+name: reviewbot
+
+services:
+  reviewbot:
+    image: ${REVIEWBOT_IMAGE:-ghcr.io/hakuhonoo/reviewbot:latest}
+    container_name: reviewbot
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file:
+      - ./reviewbot.env
+    ports:
+      # Admin UI and MCP endpoint, on this machine only.
+      - "127.0.0.1:${REVIEWBOT_HOST_PORT:-8480}:8080"
+    volumes:
+      - reviewbot-data:/data
+      - reviewbot-work:/work
+      - reviewbot-updater:/updater
+    depends_on:
+      testdb:
+        condition: service_healthy
+    networks:
+      - reviewbot
+    # Leaves room for the developer's own stack while a check runs.
+    cpus: "4"
+    mem_limit: 10g
+
+  # A Postgres for the stages of client repositories (test data only, never published on the host).
+  testdb:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: reviewbot
+      POSTGRES_PASSWORD: reviewbot
+      POSTGRES_DB: reviewbot
+    volumes:
+      - reviewbot-testdb:/var/lib/postgresql/data
+    networks:
+      - reviewbot
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U reviewbot -d reviewbot"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Self-update: the same image, running `reviewbot updater`. It pulls the image every few minutes
+  # and, when it changed, replaces the reviewbot container with a copy on the new image once it is
+  # idle (or after the longest wait), rolling back if the copy does not come up; then it moves
+  # itself to the new image. Settings, status and log: admin UI, Updates (through the
+  # reviewbot-updater volume). Only this container has the Docker socket, never the one that runs
+  # pull request code, and it gets none of the secrets in reviewbot.env. Registry login: its own
+  # volume, see README "Updates".
+  updater:
+    image: ${REVIEWBOT_IMAGE:-ghcr.io/hakuhonoo/reviewbot:latest}
+    container_name: reviewbot-updater
+    restart: unless-stopped
+    command: ["reviewbot", "updater"]
+    environment:
+      REVIEWBOT_IMAGE: ${REVIEWBOT_IMAGE:-ghcr.io/hakuhonoo/reviewbot:latest}
+    # The image's healthcheck is the bot's web server, which this container does not run.
+    healthcheck:
+      disable: true
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - reviewbot-registry-auth:/root/.docker
+      - reviewbot-updater:/state
+    networks:
+      - reviewbot
+
+volumes:
+  reviewbot-data:
+  reviewbot-work:
+  reviewbot-testdb:
+  reviewbot-registry-auth:
+  reviewbot-updater:
+
+networks:
+  reviewbot:
+    name: reviewbot

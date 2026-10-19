@@ -1,0 +1,13 @@
+node_modules/
+dist/
+coverage/
+*.log
+
+# Secrets never go into git: the env file lives next to the compose file on the host.
+*.env
+!*.env.example
+.env
+deploy/.docker/
+# Local Claude Code settings and dev-server configs (per machine, never shared)
+.claude/
+.playwright-mcp/

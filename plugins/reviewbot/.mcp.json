@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "reviewbot": {
+      "type": "http",
+      "url": "${user_config.reviewbot_url}/mcp",
+      "headers": {
+        "Authorization": "Bearer ${user_config.reviewbot_token}"
+      }
+    }
+  }
+}

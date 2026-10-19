@@ -1,0 +1,3 @@
+#!/bin/sh
+# `docker exec reviewbot reviewbot reset-password` and friends.
+exec node /opt/reviewbot/dist/cli.js "$@"

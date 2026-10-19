@@ -1,0 +1,25 @@
+{
+  "name": "reviewbot",
+  "displayName": "ReviewBot",
+  "description": "Administer a ReviewBot server from Claude Code: why a pull request did not merge, run logs, re-runs, repositories and stages, AI providers and updates.",
+  "author": { "name": "Arendariuk Andrii", "url": "https://github.com/Hakuhonoo" },
+  "homepage": "https://github.com/Hakuhonoo/reviewbot",
+  "repository": "https://github.com/Hakuhonoo/reviewbot",
+  "license": "Apache-2.0",
+  "keywords": ["code-review", "pull-requests", "ci", "merge", "mcp"],
+  "userConfig": {
+    "reviewbot_url": {
+      "type": "string",
+      "title": "ReviewBot address",
+      "description": "Where you open the ReviewBot admin UI, without a trailing slash.",
+      "default": "http://localhost:8480"
+    },
+    "reviewbot_token": {
+      "type": "string",
+      "title": "ReviewBot MCP token",
+      "description": "Create one in the admin UI under Settings > MCP tokens (it starts with rbt_).",
+      "sensitive": true,
+      "required": true
+    }
+  }
+}

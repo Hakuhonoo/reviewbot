@@ -1,0 +1,178 @@
+import type { ReviewComment, ReviewVerdict } from "./verdict.js";
+
+/**
+ * How a pull request is split for review and how the batch results become one verdict. A batch
+ * counts as reviewed only when its provider proved that every line of its diff reached the model
+ * (checked by ReviewBot, not taken from what the model says). Pure, so it is unit-tested.
+ */
+
+export const DEFAULT_BATCH_LINES = 1500;
+
+export type ChangedFile = { path: string; added: number; deleted: number; binary: boolean };
+
+/**
+ * Reads `git diff --numstat --no-renames -z`: NUL-separated records with raw paths. Without `-z` git
+ * quotes unusual paths (non-ASCII, quotes, backslashes), and a quoted path matches no file.
+ */
+export function parseNumstat(text: string): ChangedFile[] {
+  return text
+    .split(text.includes("\0") ? "\0" : "\n")
+    .map((line) => line.replace(/^\n+|\n+$/g, ""))
+    .filter(Boolean)
+    .map((line) => {
+      const [added, deleted, ...rest] = line.split("\t");
+      const binary = added === "-" || deleted === "-";
+      return { path: rest.join("\t"), added: binary ? 0 : Number(added), deleted: binary ? 0 : Number(deleted), binary };
+    });
+}
+
+/** Compiles skip patterns; an invalid pattern is rejected when the config is saved. */
+export function skipMatchers(patterns: readonly string[]): RegExp[] {
+  return patterns.map((p) => new RegExp(p));
+}
+
+/**
+ * Generated or reference files (the stage's skip patterns) and binary files are not reviewed line by
+ * line; they are still listed for context. Text formats that can run script (SVG, HTML) are reviewed
+ * like code unless a pattern says otherwise.
+ */
+export function isReviewed(file: ChangedFile, skip: readonly RegExp[]): boolean {
+  return !file.binary && !skip.some((re) => re.test(file.path));
+}
+
+export type Batch = { index: number; files: string[]; estimatedLines: number };
+
+/**
+ * Files in path order (keeps a folder together), packed up to the budget. A file larger than the
+ * budget gets a batch of its own and is read in several parts.
+ */
+export function planBatches(files: readonly ChangedFile[], skip: readonly RegExp[], budget = DEFAULT_BATCH_LINES): Batch[] {
+  const batches: Batch[] = [];
+  let current: Batch | null = null;
+  for (const file of [...files].filter((f) => isReviewed(f, skip)).sort((a, b) => a.path.localeCompare(b.path))) {
+    // Hunk headers and context lines come on top of the changed lines.
+    const lines = Math.ceil((file.added + file.deleted) * 1.3) + 12;
+    if (!current || (current.files.length && current.estimatedLines + lines > budget)) {
+      current = { index: batches.length + 1, files: [], estimatedLines: 0 };
+      batches.push(current);
+    }
+    current.files.push(file.path);
+    current.estimatedLines += lines;
+  }
+  return batches;
+}
+
+const NPM_REGISTRY = "https://registry.npmjs.org/";
+
+/**
+ * A skipped package-lock.json is checked here instead: a `resolved` URL that points anywhere but the
+ * npm registry can pull an arbitrary tarball. Fails closed: anything it cannot read is an issue.
+ */
+export function lockfileRegistryIssues(lockText: string | null): string[] {
+  if (lockText === null) return ["package-lock.json was deleted"];
+  let lock: { lockfileVersion?: unknown; packages?: unknown; dependencies?: unknown };
+  try {
+    lock = JSON.parse(lockText) as typeof lock;
+  } catch {
+    return ["package-lock.json is not valid JSON"];
+  }
+  if (typeof lock.lockfileVersion !== "number" || lock.lockfileVersion < 2) return [`unsupported lockfileVersion ${String(lock.lockfileVersion)}`];
+  if (!lock.packages || typeof lock.packages !== "object") return ["package-lock.json has no packages map"];
+  const issues: string[] = [];
+  const check = (name: string, entry: unknown) => {
+    if (!entry || typeof entry !== "object") return;
+    const resolved = (entry as { resolved?: unknown }).resolved;
+    if (resolved !== undefined && (typeof resolved !== "string" || !resolved.startsWith(NPM_REGISTRY))) {
+      issues.push(`${name || "(root)"} resolves to ${String(resolved)}`);
+    }
+  };
+  for (const [name, entry] of Object.entries(lock.packages as Record<string, unknown>)) check(name, entry);
+  // The legacy `dependencies` tree (still written next to `packages` in v2) is checked as well.
+  const walk = (deps: unknown, prefix: string) => {
+    if (!deps || typeof deps !== "object") return;
+    for (const [name, entry] of Object.entries(deps as Record<string, unknown>)) {
+      check(`${prefix}${name}`, entry);
+      walk((entry as { dependencies?: unknown } | null)?.dependencies, `${prefix}${name} > `);
+    }
+  };
+  walk(lock.dependencies, "dependencies: ");
+  return issues;
+}
+
+/** Adds the lockfile check to the review: any foreign `resolved` URL blocks. */
+export function withLockfileFindings(review: ReviewVerdict, issues: readonly string[]): ReviewVerdict {
+  if (!issues.length) return review;
+  const listed = issues.slice(0, 20).map((i) => `- ${i}`).join("\n");
+  const more = issues.length > 20 ? `\n- … and ${issues.length - 20} more` : "";
+  return {
+    verdict: review.verdict === "not_reviewed" ? "not_reviewed" : "request_changes",
+    blockingIssues: review.blockingIssues + 1,
+    summary: `${review.summary}\n\n**package-lock.json:** ${issues.length} problem(s) found by the registry check.`,
+    comments: [...review.comments, { path: "package-lock.json", line: 1, body: `Blocking: lockfile registry check failed:\n${listed}${more}` }],
+  };
+}
+
+/** Lines of a text file (as editors and Read tools number them), without the empty element after a final newline. */
+export function countLines(text: string): number {
+  if (!text) return 0;
+  const parts = text.split("\n").length;
+  return text.endsWith("\n") ? parts - 1 : parts;
+}
+
+export type BatchResult = { batch: Batch; review: ReviewVerdict; fullyRead: boolean };
+
+/**
+ * One batch verdict from its attempts. Coverage adds up over attempts, so findings must too: any
+ * requested change wins, blockers keep the highest count, every comment is kept. A retry that only
+ * read the missed lines can never wash out what an earlier attempt found.
+ */
+export function mergeAttempts(attempts: readonly ReviewVerdict[]): ReviewVerdict {
+  const real = attempts.filter((a) => a.verdict !== "not_reviewed");
+  const verdict: ReviewVerdict["verdict"] = real.some((a) => a.verdict === "request_changes")
+    ? "request_changes"
+    : real.some((a) => a.verdict === "approve")
+      ? "approve"
+      : "not_reviewed";
+  const seen = new Set<string>();
+  const comments = attempts
+    .flatMap((a) => a.comments)
+    .filter((c) => {
+      const key = `${c.path}:${c.line}:${c.body}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  return {
+    verdict,
+    blockingIssues: Math.max(0, ...attempts.map((a) => a.blockingIssues)),
+    summary: attempts.map((a) => a.summary).filter(Boolean).join("\n\n"),
+    comments,
+  };
+}
+
+/**
+ * One verdict for the pull request: approve only when every batch was fully read and approved with
+ * nothing blocking. A batch that was not fully read makes the whole review "not_reviewed".
+ */
+export function combineBatchResults(results: readonly BatchResult[], skipped: readonly string[]): ReviewVerdict {
+  if (!results.length) {
+    // Only lockfiles, mockups or binaries changed: nothing to read line by line, so a person decides.
+    const summary = `Only generated or reference files changed (${skipped.length}): merge by hand after a look.`;
+    return { verdict: "not_reviewed", blockingIssues: 0, summary, comments: [] };
+  }
+  const comments: ReviewComment[] = results.flatMap((r) => r.review.comments);
+  const blockingIssues = results.reduce((sum, r) => sum + r.review.blockingIssues, 0);
+  const unread = results.filter((r) => !r.fullyRead || r.review.verdict === "not_reviewed");
+  const changes = results.some((r) => r.review.verdict === "request_changes") || blockingIssues > 0;
+  const verdict: ReviewVerdict["verdict"] = unread.length ? "not_reviewed" : changes ? "request_changes" : "approve";
+  const files = results.reduce((n, r) => n + r.batch.files.length, 0);
+  const summary = [
+    `Reviewed ${files} files in ${results.length} batch${results.length === 1 ? "" : "es"}${unread.length ? "." : "; every line of each batch diff was read."}`,
+    unread.length ? `Not fully reviewed: batch ${unread.map((r) => r.batch.index).join(", ")}.` : "",
+    skipped.length ? `Not reviewed line by line (generated or reference files): ${skipped.length} files.` : "",
+    ...results.map((r) => `**Batch ${r.batch.index}** (${r.batch.files.length} files, ${r.review.verdict}): ${r.review.summary}`),
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+  return { verdict, blockingIssues, summary, comments };
+}
