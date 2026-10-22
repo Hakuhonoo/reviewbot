@@ -1,5 +1,7 @@
 import { KeyStore } from "../src/ai/keys.js";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { providerKinds } from "../src/ai/registry.js";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -46,6 +48,94 @@ describe("password store", () => {
   });
 });
 
+describe("sessions across a restart", () => {
+  const setup = () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "rb-sessions-"));
+    const store = new PasswordStore(path.join(dir, "admin-password.json"));
+    const file = path.join(dir, "sessions.json");
+    const clock = { now: Date.parse("2026-10-20T09:00:00Z") };
+    const open = () => new Sessions(store, file, () => clock.now);
+    return { store, file, clock, open };
+  };
+
+  it("a session outlives a restart, and the file holds only a hash of its id", () => {
+    const { file, open } = setup();
+    const id = open().create();
+    const raw = readFileSync(file, "utf8");
+    expect(raw).not.toContain(id);
+    expect(JSON.parse(raw).sessions[0].key).toBe(createHash("sha256").update(id).digest("hex"));
+    if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(open().valid(id)).toBe(true);
+    expect(open().valid("someone-else")).toBe(false);
+  });
+
+  it("logout and a password change end it for the restarted process too", async () => {
+    const { store, open } = setup();
+    const first = open();
+    const gone = first.create();
+    const kept = first.create();
+    first.destroy(gone);
+    expect(open().valid(gone)).toBe(false);
+    expect(open().valid(kept)).toBe(true);
+    // Another process (reset-password) changes the password: the stored sessions no longer count.
+    await store.set("a much better password");
+    expect(open().valid(kept)).toBe(false);
+    // A change made here keeps only the session that made it.
+    const here = open();
+    const mine = here.create();
+    const renewed = here.renew(mine);
+    expect(open().valid(renewed)).toBe(true);
+    expect(open().valid(mine)).toBe(false);
+  });
+
+  it("the idle and the maximum age still apply after a restart, and use is written down at most every minute", () => {
+    const { clock, file, open } = setup();
+    const sessions = open();
+    const id = sessions.create();
+    const written = () => JSON.parse(readFileSync(file, "utf8")).sessions[0].lastSeen;
+    clock.now += 30_000;
+    sessions.valid(id);
+    expect(written()).toBe(clock.now - 30_000);
+    clock.now += 30_000;
+    sessions.valid(id);
+    expect(written()).toBe(clock.now);
+    // Idle for more than 12 hours: gone, also after a restart.
+    clock.now += 13 * 3600_000;
+    expect(open().valid(id)).toBe(false);
+    // Used every few hours, it still ends after 7 days.
+    const busy = open().create();
+    for (let h = 6; h <= 7 * 24 + 6; h += 6) {
+      clock.now += 6 * 3600_000;
+      expect(open().valid(busy), `after ${h} h`).toBe(h <= 7 * 24);
+    }
+  });
+
+  it("a broken or foreign file means no sessions, not a crash", () => {
+    const { file, open } = setup();
+    writeFileSync(file, "{not json");
+    expect(open().valid("x")).toBe(false);
+    writeFileSync(file, JSON.stringify({ sessions: [{ key: "not-a-hash", created: 1, lastSeen: 1, passwordVersion: "default" }, "junk"] }));
+    const sessions = open();
+    expect(sessions.valid("x")).toBe(false);
+    const id = sessions.create();
+    expect(JSON.parse(readFileSync(file, "utf8")).sessions).toHaveLength(1);
+    expect(open().valid(id)).toBe(true);
+  });
+
+  it("keeps at most 100 sessions, dropping the least recently used", () => {
+    const { clock, open } = setup();
+    const sessions = open();
+    const first = sessions.create();
+    clock.now += 1000;
+    const second = sessions.create();
+    clock.now += 1000;
+    sessions.valid(first);
+    for (let i = 0; i < 99; i++) sessions.create();
+    expect(open().valid(first)).toBe(true);
+    expect(open().valid(second)).toBe(false);
+  });
+});
+
 describe("login limiter", () => {
   it("refuses after five failures in the window and allows again later", () => {
     const limiter = new LoginLimiter(5, 1000, 50);
@@ -83,7 +173,7 @@ describe("HTTP server", () => {
     const config = new ConfigStore(configFile);
     const runs = new RunStore(path.join(dir, "runs"), path.join(dir, "logs"));
     const bot = Object.assign(new EventEmitter(), {
-      status: () => ({ version: "test", paused: false, running: null, waiting: [], forwarders: [] }),
+      status: () => ({ version: "test", paused: false, maxParallelRuns: 5, running: [], waiting: [], forwarders: [] }),
       rerun: async (repo: string, n: number) => `queued ${repo}#${n}`,
       cancel: (repo: string, n: number) => `cancelled ${repo}#${n}`,
       offer: () => false,
@@ -206,6 +296,11 @@ describe("HTTP server", () => {
     expect(JSON.stringify(stages.content)).toContain("npm test");
     const bad = await client.callTool({ name: "update_settings", arguments: { changes: { onFailure: "explode" } } });
     expect(bad.isError).toBe(true);
+    // The AI agents are whatever provider kinds are installed, never a fixed list.
+    const kinds = await client.callTool({ name: "list_ai_kinds", arguments: {} });
+    const listed = JSON.parse((kinds.content as { text: string }[])[0].text) as { kind: string; providers: string[] }[];
+    expect(listed.map((k) => k.kind)).toEqual(providerKinds().map((k) => k.kind));
+    expect(listed.map((k) => k.kind)).toEqual(expect.arrayContaining(["test-api", "test-local"]));
     const rerun = await client.callTool({ name: "rerun_pr", arguments: { repo: "acme/app", number: 4 } });
     expect(JSON.stringify(rerun.content)).toContain("queued acme/app#4");
     await client.close();

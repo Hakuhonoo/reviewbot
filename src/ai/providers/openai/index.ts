@@ -13,6 +13,7 @@ export const provider: AiProviderModule = {
   needsKey: true,
   keyHint: "An OpenAI API key (sk-…).",
   maxOutputTokens: true,
+  reasoning: ["low", "medium", "high"],
   // OpenAI's current models take max_completion_tokens and only their default temperature.
-  complete: (r, fetchImpl) => openAiChat(r, fetchImpl, { preset: PRESET, jsonMode: true, tokenField: "max_completion_tokens", temperature: false }),
+  complete: (r, fetchImpl) => openAiChat(r, fetchImpl, { preset: PRESET, jsonMode: true, tokenField: "max_completion_tokens", temperature: false, reasoningEffort: true }),
 };

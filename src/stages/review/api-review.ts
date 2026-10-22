@@ -1,13 +1,13 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { extractJson, type Fetch } from "../../ai/provider.js";
+import { RateLimited, extractJson, type Completion, type Fetch } from "../../ai/provider.js";
 import { complete } from "../../ai/registry.js";
 import type { AiProvider } from "../../config/schema.js";
-import { errorMessage } from "../../util.js";
+import { errorMessage, sleep } from "../../util.js";
 import type { StageContext } from "../types.js";
 import { mergeAttempts, type Batch, type BatchResult } from "./plan.js";
 import { readTreeFile } from "./tree-file.js";
-import { REVIEW_SCHEMA, parseReviewVerdict, type ReviewVerdict } from "./verdict.js";
+import { REVIEW_SCHEMA, SEVERITY_SCALE, parseReviewVerdict, type ReviewVerdict } from "./verdict.js";
 
 /**
  * A batch reviewed by a model behind an HTTP API (an AI provider with `complete`, src/ai/providers/).
@@ -35,6 +35,8 @@ export type ApiBatchInput = {
   timeoutMinutes: number;
   batch: Batch & { patch: string; lines: number };
   batches: number;
+  /** Tests only: shorter rate-limit waits. */
+  rateLimitWaits?: { first: number; max: number };
 };
 
 export function guidance(tree: string): string {
@@ -100,9 +102,10 @@ Your part is the diff below (${input.patchLines} lines, ${input.fileCount} files
 reviewed separately. Automated checks (tests, lint, build) run as separate stages.
 
 Comment only on lines in your part. Return one comment per real problem with the file path (relative to the
-repository root) and the line in the new version of the file. The verdict is "approve" only when nothing in your
-part is blocking. Style nits and optional suggestions never block. A bug, a security gap, a broken migration or a
-missing permission check always blocks. If you could not read your part, answer "not_reviewed" and say why.
+repository root), the line in the new version of the file and its severity.
+${SEVERITY_SCALE}
+The verdict is "approve" when you found nothing and "request_changes" when you return any comment. If you could not
+read your part, answer "not_reviewed" and say why.
 
 The diff below carries ${input.checkpoints} checkpoint lines of the form "### CHECKPOINT <n> <token> ###": one before the
 diff, one after it, and one every ${CHECKPOINT_EVERY} lines in between. They are not part of the diff: skip them when you
@@ -111,6 +114,30 @@ work out line numbers. Return the token of every checkpoint line, in order, as "
 Answer with this JSON shape: ${JSON.stringify({ ...REVIEW_SCHEMA.properties, checkpoints: { type: "array", items: { type: "string" } } })}
 
 ${input.patch}`;
+}
+
+/**
+ * Batches run in parallel (src/core/review-slots.ts), so an API may ask to slow down. Such an answer
+ * is waited out, not counted as an attempt: the wait the API named (Retry-After), else a doubling
+ * one from RATE_LIMIT_FIRST_WAIT_MS, at most RATE_LIMIT_MAX_WAIT_MS each and RATE_LIMIT_WAITS times
+ * per attempt. The attempt's timeout and a cancel still end it.
+ */
+export const RATE_LIMIT_WAITS = 6;
+export const RATE_LIMIT_FIRST_WAIT_MS = 10_000;
+export const RATE_LIMIT_MAX_WAIT_MS = 120_000;
+
+async function completeWaitingOutLimits(ctx: StageContext, label: string, send: () => Promise<Completion>, signal: AbortSignal, waits = { first: RATE_LIMIT_FIRST_WAIT_MS, max: RATE_LIMIT_MAX_WAIT_MS }): Promise<Completion> {
+  for (let wait = 0; ; wait++) {
+    try {
+      return await send();
+    } catch (error) {
+      if (!(error instanceof RateLimited) || wait >= RATE_LIMIT_WAITS || signal.aborted) throw error;
+      const ms = Math.min(error.retryAfterMs ?? waits.first * 2 ** wait, waits.max);
+      ctx.log(`${label}: ${ctx.redact(error.message)}; waiting ${Math.ceil(ms / 1000)}s before sending it again\n`);
+      await sleep(ms, signal);
+      if (signal.aborted) throw error;
+    }
+  }
 }
 
 const sameTokens = (answer: unknown, expected: readonly string[]) =>
@@ -142,14 +169,20 @@ export async function apiReviewBatch(ctx: StageContext, input: ApiBatchInput, fe
     let problem: string;
     try {
       const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(input.timeoutMinutes * 60_000)]);
-      const answer = await complete({ provider: input.provider, key: input.key, model: input.model, system: API_SYSTEM_PROMPT, user, signal }, fetchImpl);
+      const answer = await completeWaitingOutLimits(
+        ctx,
+        `batch ${input.batch.index}`,
+        () => complete({ provider: input.provider, key: input.key, model: input.model, system: API_SYSTEM_PROMPT, user, signal }, fetchImpl),
+        signal,
+        input.rateLimitWaits
+      );
       const json = extractJson(answer.text) as Record<string, unknown> | null;
       if (!answer.complete) problem = `the answer was cut off (${answer.finishReason})`;
       else if (!json) problem = "the answer was not JSON";
       else if (!sameTokens(json.checkpoints, marked.tokens)) problem = "the answer did not return every checkpoint: the diff did not fully reach the model (context too small?)";
       else {
         const review = parseReviewVerdict({ structured_output: json });
-        ctx.log(`  result: ${review.verdict}, ${review.blockingIssues} blocking, ${review.comments.length} comments\n`);
+        ctx.log(`  result: ${review.verdict}, ${review.comments.length} comments\n`);
         attempts.push(review);
         if (review.verdict !== "not_reviewed") return { batch: input.batch, review: mergeAttempts(attempts), fullyRead: true };
         problem = "the model answered not_reviewed";

@@ -1,5 +1,7 @@
 import { z } from "zod";
+import { REASONING_LEVELS } from "../ai/provider.js";
 import { PROVIDERS, providerModule, starterProviders } from "../ai/registry.js";
+import { DEFAULT_MIN_SEVERITY, SEVERITIES } from "../stages/review/verdict.js";
 
 /**
  * ReviewBot's configuration: global settings, and per repository its base branch, merge rules,
@@ -41,6 +43,13 @@ export const commandStageSchema = z.object({
    * (e.g. `DATABASE_URL=.../app_${REVIEWBOT_STAGE}`).
    */
   workspace: z.enum(["shared", "own"]).default("shared"),
+  /**
+   * Which of the repository's databases this stage gets, by database id: `run` (the default for a
+   * database not listed) is the run's, made before the first stage and dropped after the last; `own`
+   * is one of its own, made right before this stage and dropped right after it, so async stages of
+   * one pull request do not share it; `none` gives it no such database.
+   */
+  databases: z.record(z.string().regex(ID), z.enum(["run", "own", "none"])).default({}),
   steps: z.array(stepSchema).min(1).max(50),
 });
 
@@ -95,10 +104,29 @@ export const aiProviderSchema = z.object({
   baseUrl: z.union([z.literal(""), z.string().url().max(300)]).default(""),
   /** Upper bound for the answer of one batch (API providers). */
   maxOutputTokens: z.number().int().min(256).max(200_000).default(8192),
+  /** How hard the model thinks, if its kind can set it (`reasoning` of the module); empty: the model's default. */
+  reasoning: z.enum(["", ...REASONING_LEVELS]).default(""),
 });
 
 /** The providers of a fresh configuration: the first installed provider module that offers itself. */
 export const DEFAULT_AI_PROVIDERS = starterProviders();
+
+/** The database types ReviewBot can make databases of (Settings → Databases; see src/core/databases.ts). */
+export const DATABASE_KINDS = ["postgresql"] as const;
+export type DatabaseKind = (typeof DATABASE_KINDS)[number];
+
+/**
+ * A database a repository's command stages need. ReviewBot makes a fresh, empty one for each run
+ * (or each stage that wants its own) on the server of its kind and drops it afterwards, also after a
+ * failure or a cancel; the stages get its address in `env`. Its name is unique among the runs at
+ * the same time: `rb_<owner>_<repo>_pr<N>[_<stage>]_<id>`.
+ */
+export const databaseSchema = z.object({
+  id: z.string().regex(ID, "lowercase letters, digits and dashes; starts with a letter or digit"),
+  kind: z.enum(DATABASE_KINDS),
+  /** The variables that get its address (e.g. DATABASE_URL and DIRECT_URL). */
+  env: z.array(z.string().regex(ENV_NAME)).min(1).max(10),
+});
 
 export const repoSchema = z.object({
   /** `owner/name` on github.com. */
@@ -111,15 +139,23 @@ export const repoSchema = z.object({
   /** Pull requests with this label are checked but never merged. */
   doNotMergeLabel: z.string().max(100).default("do-not-merge"),
   /**
-   * After a run, post one report on the pull request: every stage's result, why a stage failed, the
-   * AI review summaries, and their findings as inline comments.
+   * After a run, post one report on the pull request: why a stage failed, and the findings of a
+   * failed AI review as one list.
    */
   postReport: z.boolean().default(true),
+  /**
+   * Incremental retries: a run after a failed one checks first only what failed (the stages and the
+   * AI review batches named in the last report), and the rest only once those pass. Needs the
+   * report (it carries the list), so it is off whenever `postReport` is.
+   */
+  incrementalRetries: z.boolean().default(true),
   /**
    * Environment for pull request code (every command stage). Test values only: it is shown in the
    * UI and is readable by the code under test. `${REVIEWBOT_*}` placeholders are expanded.
    */
   env: z.record(z.string().regex(ENV_NAME), z.string().max(4000)).default({}),
+  /** Databases made for each run (or each stage that wants its own); see databaseSchema. */
+  databases: z.array(databaseSchema).max(10).default([]),
   stages: z.array(stageSchema).max(30).default([]),
 });
 
@@ -145,20 +181,61 @@ export const updatesSchema = z.object({
   window: z.union([z.literal(""), z.string().regex(TIME_WINDOW, "HH:MM-HH:MM (UTC), e.g. 02:00-06:00")]).default(""),
 });
 
+/**
+ * The database servers (Settings → Databases). A server starts when a run first needs it (its image
+ * is downloaded on first use) and keeps its data in memory only; the updater runs it.
+ */
+export const databaseServersSchema = z.object({
+  postgresql: z
+    .object({
+      /** Stopped after this long without a run that needs it; 0 keeps it running. */
+      idleMinutes: z.number().int().min(0).max(24 * 60).default(30),
+      /** Memory limit of the server, its databases included (they live in memory). */
+      memoryMb: z.number().int().min(256).max(65_536).default(1024),
+    })
+    .default({ idleMinutes: 30, memoryMb: 1024 }),
+});
+
 export const settingsSchema = z.object({
   /** Paused: queued pull requests wait; the running job finishes. */
   paused: z.boolean().default(false),
+  /**
+   * Pull requests checked at the same time (each in its own worktree). Runs of one repository share
+   * its env: its databases (one per run, see databaseSchema) and `${REVIEWBOT_PORT}` (ports of the
+   * run alone) keep them apart; or set this to 1. One pull request is never checked twice at once.
+   */
+  maxParallelRuns: z.number().int().min(1).max(20).default(5),
+  /**
+   * AI review batches running at the same time, all runs and AI providers together (src/core/review-slots.ts),
+   * shared evenly between the runs. Batches that run a process here also count against `reviewMemoryBudgetMb`.
+   */
+  maxParallelBatches: z.number().int().min(1).max(100).default(8),
   /** Global switch on top of each repository's `merge`. */
   mergeEnabled: z.boolean().default(true),
   /**
    * After the first failed stage nothing new starts. `cancel` stops the stages still running
-   * (frees the queue and AI usage sooner); `finish` lets them complete and report.
+   * (frees the queue and AI usage sooner); `finish` lets them complete and report. With incremental
+   * retries, `cancel` applies only to the rest of a retry: a full run and the retry of what failed
+   * finish what they started, since the next run starts from their results.
    */
   onFailure: z.enum(["cancel", "finish"]).default("finish"),
   /** AI providers for review stages. Their API keys are stored apart (see src/ai/keys.ts), never here. */
   aiProviders: z.array(aiProviderSchema).max(20).default(() => DEFAULT_AI_PROVIDERS.map((p) => ({ ...p }))),
   /** The provider of review stages that do not name one. */
   defaultAiProvider: z.string().max(40).default(DEFAULT_AI_PROVIDERS[0]?.id ?? ""),
+  /**
+   * AI review findings are rated notice, low, medium, high or critical. Those at or above this block
+   * the merge, are posted and are retried incrementally; the ones below are only kept in the run log.
+   * Older configurations stored it as 1 (notice) to 5 (critical).
+   */
+  minSeverity: z.preprocess((v) => (typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 5 ? SEVERITIES[v - 1] : v), z.enum(SEVERITIES)).default(DEFAULT_MIN_SEVERITY),
+  /**
+   * Memory planned for the AI review batches that run a process here (tool providers), all runs
+   * together: as many run at once as fit, shared evenly between the runs (src/core/review-slots.ts),
+   * each counted with what such batches were measured to take (src/core/review-memory.ts). API
+   * batches take none of it. An estimate, not a limit: nothing caps the processes.
+   */
+  reviewMemoryBudgetMb: z.number().int().min(256).max(262_144).default(4096),
   /** Catch-up scans while a webhook forwarder is down; 0 turns them off. */
   fallbackPollMinutes: z.number().int().min(0).max(24 * 60).default(15),
   /** Runs kept in the history (older runs and their logs are deleted). */
@@ -166,6 +243,7 @@ export const settingsSchema = z.object({
   /** Address of this admin UI as you open it (e.g. http://localhost:8480); commit statuses link to the run. */
   publicUrl: z.union([z.literal(""), z.string().url().max(300)]).default(""),
   updates: updatesSchema.default(updatesSchema.parse({})),
+  databases: databaseServersSchema.default(databaseServersSchema.parse({})),
 });
 
 export const configSchema = z.object({
@@ -178,6 +256,8 @@ export type Step = z.infer<typeof stepSchema>;
 export type CommandStage = z.infer<typeof commandStageSchema>;
 export type ReviewStage = z.infer<typeof reviewStageSchema>;
 export type AiProvider = z.infer<typeof aiProviderSchema>;
+export type Database = z.infer<typeof databaseSchema>;
+export type DatabaseServers = z.infer<typeof databaseServersSchema>;
 export type Stage = z.infer<typeof stageSchema>;
 export type RepoConfig = z.infer<typeof repoSchema>;
 export type Settings = z.infer<typeof settingsSchema>;
@@ -194,6 +274,7 @@ export function configProblems(config: Config): string[] {
     if (repos.has(key)) problems.push(`${repo.repo}: listed twice`);
     repos.add(key);
     problems.push(...stageProblems(repo.stages).map((p) => `${repo.repo}: ${p}`));
+    problems.push(...databaseProblems(repo.databases, repo.stages).map((p) => `${repo.repo}: ${p}`));
     for (const stage of repo.stages) {
       if (stage.kind === "ai-review" && stage.provider && !providers.has(stage.provider)) problems.push(`${repo.repo}: stage ${stage.id} uses AI provider "${stage.provider}", which does not exist`);
     }
@@ -207,6 +288,9 @@ export function aiProblems(settings: Pick<Settings, "aiProviders" | "defaultAiPr
   for (const p of settings.aiProviders) {
     if (ids.has(p.id)) problems.push(`AI provider id "${p.id}" is used twice`);
     ids.add(p.id);
+    const module = providerModule(p.kind);
+    if (p.reasoning && module && !module.reasoning?.includes(p.reasoning))
+      problems.push(`AI provider ${p.id}: a ${module.label} provider ${module.reasoning?.length ? `takes the reasoning levels ${module.reasoning.join(", ")}` : "has no reasoning level"}`);
     if (providerModule(p.kind)?.address === "required" && !p.baseUrl) problems.push(`AI provider ${p.id}: a ${providerModule(p.kind)!.label} provider needs its address (baseUrl)`);
   }
   // No providers at all is allowed (no provider module installed); then review stages cannot run.
@@ -226,7 +310,32 @@ function migrate(raw: unknown): unknown {
   const { reviewModel, ...rest } = settings;
   const heir = PROVIDERS.find((p) => p.legacy?.reviewModel && p.starter);
   if (typeof reviewModel !== "string" || !reviewModel || !heir?.starter) return raw;
-  return { ...config, settings: { ...rest, aiProviders: [{ ...heir.starter, kind: heir.kind, baseUrl: "", maxOutputTokens: 8192, model: reviewModel }], defaultAiProvider: heir.starter.id } };
+  return { ...config, settings: { ...rest, aiProviders: [{ ...heir.starter, kind: heir.kind, baseUrl: "", maxOutputTokens: 8192, model: reviewModel, reasoning: "" }], defaultAiProvider: heir.starter.id } };
+}
+
+/** Unique ids, no variable set by two databases, and stages that name only databases that exist. */
+export function databaseProblems(databases: readonly Database[], stages: readonly Stage[]): string[] {
+  const problems: string[] = [];
+  const ids = new Set<string>();
+  const owner = new Map<string, string>();
+  for (const db of databases) {
+    if (ids.has(db.id)) problems.push(`database id "${db.id}" is used twice`);
+    ids.add(db.id);
+    for (const name of db.env) {
+      if (owner.has(name)) problems.push(`databases ${owner.get(name)} and ${db.id} both set ${name}`);
+      else owner.set(name, db.id);
+    }
+  }
+  for (const stage of stages) {
+    if (stage.kind !== "command") continue;
+    for (const id of Object.keys(stage.databases)) if (!ids.has(id)) problems.push(`stage ${stage.id} names database "${id}", which does not exist`);
+  }
+  return problems;
+}
+
+/** How a stage uses a database: command stages get every database of the run unless they say otherwise. */
+export function databaseMode(stage: Stage, id: string): "run" | "own" | "none" {
+  return stage.kind === "command" ? (stage.databases[id] ?? "run") : "none";
 }
 
 export function stageProblems(stages: readonly Stage[]): string[] {
@@ -275,7 +384,7 @@ export function stageLabel(stage: Stage): string {
  * stages in the shared workspace) or the repository env (e.g. one DATABASE_URL). Shown in the UI as
  * a warning; running Vitest while Playwright reseeds the same database breaks tests.
  */
-export function concurrencyRisks(stages: readonly Stage[]): string[] {
+export function concurrencyRisks(stages: readonly Stage[], databases: readonly Database[] = []): string[] {
   const list = stages.filter((s) => s.enabled);
   const risks: string[] = [];
   for (let i = 0; i < list.length; i++) {
@@ -284,7 +393,13 @@ export function concurrencyRisks(stages: readonly Stage[]): string[] {
       const b = list[j];
       if (!mayOverlap(list, i, j)) continue;
       if (a.kind !== "command" || b.kind !== "command") continue;
-      const shared = a.workspace === "shared" && b.workspace === "shared" ? "the worktree and the database" : "the database (same repository env)";
+      const tree = a.workspace === "shared" && b.workspace === "shared";
+      // With databases the data is theirs: shared when both stages use one database of the run.
+      const sharedDb = databases.filter((d) => databaseMode(a, d.id) === "run" && databaseMode(b, d.id) === "run").map((d) => d.id);
+      const data = !databases.length || sharedDb.length > 0;
+      if (!tree && !data) continue;
+      const db = databases.length ? `the database${sharedDb.length > 1 ? "s" : ""} ${sharedDb.join(", ")}` : "the database";
+      const shared = tree && data ? `the worktree and ${db}` : tree ? "the worktree" : databases.length ? db : "the database (same repository env)";
       risks.push(`${a.id} and ${b.id} can run at the same time and share ${shared}`);
     }
   }

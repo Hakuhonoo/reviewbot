@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { KeyStore } from "./ai/keys.js";
-import { addressOf } from "./ai/provider.js";
+import { DEFAULT_TOOL_BATCH_MEMORY_MB, addressOf } from "./ai/provider.js";
+import { memoryKey, reviewMemory } from "./core/review-memory.js";
 import { providerKinds, providerModule } from "./ai/registry.js";
 import {
   aiProviderSchema,
@@ -20,6 +21,10 @@ import type { ConfigStore } from "./config/store.js";
 import type { Bot } from "./core/bot.js";
 import type { RunFilter, RunFilterStatus, RunStore } from "./core/runs.js";
 import type { Updater, UpdaterAction } from "./updater/channel.js";
+import type { DatabaseServers } from "./core/databases.js";
+import { detectDatabases } from "./core/detect.js";
+import { readRepoFile } from "./core/github.js";
+import { DATABASE_KINDS, databaseSchema, type DatabaseKind } from "./config/schema.js";
 
 export const RUN_FILTER_STATUSES: readonly RunFilterStatus[] = ["running", "merged", "passed", "failed", "error", "cancelled", "superseded", "stale", "conflict", "requeued", "not_reviewed"];
 
@@ -33,7 +38,10 @@ export class Admin {
     readonly bot: Bot,
     readonly runs: RunStore,
     readonly keys: KeyStore,
-    readonly updater: Updater
+    readonly updater: Updater,
+    readonly databases: DatabaseServers | null = null,
+    /** Reads a file of a repository on a branch (Detect); overridable for tests. */
+    private readonly readFile: (repo: string, ref: string, path: string) => Promise<string | null> = readRepoFile
   ) {}
 
   status() {
@@ -71,7 +79,7 @@ export class Admin {
 
   getConfig(): Config & { risks: Record<string, string[]> } {
     const config = this.config.get();
-    return { ...config, risks: Object.fromEntries(config.repos.map((r) => [r.repo, concurrencyRisks(r.stages)])) };
+    return { ...config, risks: Object.fromEntries(config.repos.map((r) => [r.repo, concurrencyRisks(r.stages, r.databases)])) };
   }
 
   getSettings(): Settings {
@@ -79,9 +87,15 @@ export class Admin {
   }
 
   updateSettings(input: unknown): Settings {
-    // `updates` is merged too: sending only `{ updates: { enabled: false } }` keeps its other fields.
+    // `updates` and `databases` are merged too: sending only `{ updates: { enabled: false } }` keeps
+    // their other fields.
+    const now = this.config.get().settings;
     const sentUpdates = isObject(input) && isObject(input.updates) ? input.updates : null;
-    const patch = sentUpdates && isObject(input) ? { ...input, updates: { ...this.config.get().settings.updates, ...sentUpdates } } : input;
+    let patch = sentUpdates && isObject(input) ? { ...input, updates: { ...now.updates, ...sentUpdates } } : input;
+    if (isObject(patch) && isObject(patch.databases)) {
+      const sent = patch.databases;
+      patch = { ...patch, databases: Object.fromEntries(Object.entries(now.databases).map(([kind, server]) => [kind, isObject(sent[kind]) ? { ...server, ...sent[kind] } : server])) };
+    }
     const parsed = parse(settingsSchema.partial(), patch);
     const before = this.config.get().settings.aiProviders;
     if (parsed.aiProviders) requireInstalledKinds(before, parsed.aiProviders);
@@ -104,15 +118,29 @@ export class Admin {
 
   /**
    * AI providers with whether a key is stored (never the key), whether their kind is installed,
-   * and the installed kinds (the folders of src/ai/providers/).
+   * and the installed kinds (the folders of src/ai/providers/). `memory`: for a provider whose batch
+   * runs a process here, the memory a batch of its model is planned with and how many were measured.
    */
   listAiProviders() {
     const settings = this.config.get().settings;
+    const memory = (p: { kind: string; model: string }) => {
+      const module = providerModule(p.kind);
+      return module?.tools ? reviewMemory.estimate(memoryKey(p.kind, p.model), module.batchMemoryMb ?? DEFAULT_TOOL_BATCH_MEMORY_MB) : null;
+    };
     return {
       defaultProvider: settings.defaultAiProvider,
-      providers: settings.aiProviders.map((p) => ({ ...p, installed: !!providerModule(p.kind), key: this.keys.info(p.id) })),
+      providers: settings.aiProviders.map((p) => ({ ...p, installed: !!providerModule(p.kind), key: this.keys.info(p.id), memory: memory(p) })),
       kinds: providerKinds(),
     };
+  }
+
+  /**
+   * The AI agents that can review here: one per installed provider kind (whatever folders this
+   * edition's src/ai/providers/ holds), with the configured providers of each kind.
+   */
+  listAiKinds() {
+    const providers = this.config.get().settings.aiProviders;
+    return providerKinds().map((k) => ({ ...k, providers: providers.filter((p) => p.kind === k.kind).map((p) => p.id) }));
   }
 
   /** Adds a provider or replaces the one with the same id. */
@@ -184,13 +212,13 @@ export class Admin {
       baseBranch: r.baseBranch,
       merge: r.merge,
       stages: r.stages.map((s) => `${s.id} (${s.kind}, ${s.mode}${s.enabled ? "" : ", disabled"})`),
-      risks: concurrencyRisks(r.stages),
+      risks: concurrencyRisks(r.stages, r.databases),
     }));
   }
 
   getRepo(name: string): RepoConfig & { risks: string[] } {
     const repo = this.requireRepo(name);
-    return { ...repo, risks: concurrencyRisks(repo.stages) };
+    return { ...repo, risks: concurrencyRisks(repo.stages, repo.databases) };
   }
 
   addRepo(input: unknown): RepoConfig {
@@ -213,6 +241,36 @@ export class Admin {
     return this.requireRepo(name);
   }
 
+  /** The database servers (Settings → Databases) and which repositories use each. */
+  listDatabaseServers() {
+    const repos = this.config.get().repos;
+    return (this.databases?.views() ?? []).map((server) => ({
+      ...server,
+      usedBy: repos.filter((r) => r.databases.some((d) => d.kind === server.kind)).map((r) => ({ repo: r.repo, databases: r.databases.filter((d) => d.kind === server.kind).map((d) => d.id) })),
+    }));
+  }
+
+  /** Stops a server now; refused while a running check uses it. */
+  stopDatabaseServer(kind: string) {
+    if (!(DATABASE_KINDS as readonly string[]).includes(kind)) throw new Error(`unknown database type "${kind}"`);
+    if (!this.databases) throw new Error("databases are not available in this ReviewBot");
+    this.databases.stopNow(kind as DatabaseKind);
+    return this.listDatabaseServers();
+  }
+
+  /** What the repository's files on its base branch (and its env here) say it needs; changes nothing. */
+  async detectDatabases(name: string) {
+    const repo = this.requireRepo(name);
+    const found = await detectDatabases((file) => this.readFile(repo.repo, repo.baseBranch, file), repo.env, repo.databases);
+    return { repo: repo.repo, branch: repo.baseBranch, found, current: repo.databases };
+  }
+
+  /** Replaces the repository's databases (validated as a whole with its stages). */
+  setDatabases(name: string, input: unknown) {
+    const databases = parse(z.array(databaseSchema).max(10), input);
+    return this.updateRepo(name, { databases });
+  }
+
   removeRepo(name: string): void {
     const current = this.requireRepo(name);
     this.config.update((c) => {
@@ -222,7 +280,7 @@ export class Admin {
 
   listStages(name: string) {
     const repo = this.requireRepo(name);
-    return { stages: repo.stages, risks: concurrencyRisks(repo.stages) };
+    return { stages: repo.stages, risks: concurrencyRisks(repo.stages, repo.databases) };
   }
 
   getStage(name: string, id: string): Stage {

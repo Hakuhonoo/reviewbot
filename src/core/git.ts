@@ -1,6 +1,7 @@
 import { chownSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import { paths, type Env } from "../env.js";
+import { serialized } from "../util.js";
 import { run, runOk } from "./run.js";
 
 /** git's answer when a ref the fetch names does not exist on the remote. */
@@ -19,6 +20,12 @@ function chownRecursive(target: string, uid: number, gid: number) {
   for (const entry of readdirSync(target)) chownRecursive(path.join(target, entry), uid, gid);
 }
 
+/**
+ * git commands on one clone, one after another: parallel runs of the same repository would otherwise
+ * race on the clone itself, the fetch's ref locks and `.git/worktrees`.
+ */
+export const withRepoLock = <T>(dir: string, fn: () => Promise<T>): Promise<T> => serialized(`git:${dir}`, fn);
+
 export type TestMerge = { kind: "merge"; mergeSha: string; baseSha: string } | { kind: "conflict"; baseSha: string } | { kind: "stale" };
 
 /**
@@ -32,8 +39,12 @@ export type TestMerge = { kind: "merge"; mergeSha: string; baseSha: string } | {
  * the head commit itself is fetched (it is in this repository: forks never run). The head is then
  * taken as current; the merge gate checks it against the pull request again before merging.
  */
-export async function buildTestMerge(env: Env, repo: string, baseBranch: string, prNumber: number, sha: string): Promise<TestMerge> {
+export function buildTestMerge(env: Env, repo: string, baseBranch: string, prNumber: number, sha: string): Promise<TestMerge> {
   const dir = repoDir(env, repo);
+  return withRepoLock(dir, () => testMergeIn(dir, repo, baseBranch, prNumber, sha));
+}
+
+async function testMergeIn(dir: string, repo: string, baseBranch: string, prNumber: number, sha: string): Promise<TestMerge> {
   if (!existsSync(path.join(dir, ".git"))) {
     rmSync(dir, { recursive: true, force: true });
     mkdirSync(path.dirname(dir), { recursive: true });
@@ -69,10 +80,12 @@ export async function mergeOnBase(dir: string, base: string, head: string, messa
 export async function addWorktree(env: Env, repo: string, name: string, mergeSha: string): Promise<string> {
   const dir = repoDir(env, repo);
   const tree = path.join(paths(env).worktrees, name);
-  await removeWorktree(env, repo, tree);
-  await runOk("git", ["worktree", "prune"], { cwd: dir });
-  mkdirSync(paths(env).worktrees, { recursive: true });
-  await runOk("git", ["worktree", "add", "--detach", tree, mergeSha], { cwd: dir });
+  await withRepoLock(dir, async () => {
+    await removeIn(dir, tree);
+    await runOk("git", ["worktree", "prune"], { cwd: dir });
+    mkdirSync(paths(env).worktrees, { recursive: true });
+    await runOk("git", ["worktree", "add", "--detach", tree, mergeSha], { cwd: dir });
+  });
   if (env.dropPrivileges) {
     chownRecursive(tree, env.runnerUid, env.runnerGid);
     for (const d of [paths(env).npmCache, env.runnerHome]) {
@@ -83,8 +96,12 @@ export async function addWorktree(env: Env, repo: string, name: string, mergeSha
   return tree;
 }
 
-export async function removeWorktree(env: Env, repo: string, tree: string): Promise<void> {
+export function removeWorktree(env: Env, repo: string, tree: string): Promise<void> {
   const dir = repoDir(env, repo);
+  return withRepoLock(dir, () => removeIn(dir, tree));
+}
+
+async function removeIn(dir: string, tree: string): Promise<void> {
   if (existsSync(dir)) await run("git", ["worktree", "remove", "--force", tree], { cwd: dir });
   rmSync(tree, { recursive: true, force: true });
 }

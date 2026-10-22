@@ -9,8 +9,8 @@ import { updatesSchema, type Updates } from "../config/schema.js";
  *
  * - `settings.json` (bot → updater): the `updates` settings, read on every tick;
  * - `request` (bot → updater): `<id> check|update`, removed by the updater once read;
- * - `status.json` (updater → bot): what runs, what is available, what it is doing, and when it last
- *   wrote (its heartbeat);
+ * - `status.json` (updater → bot): what runs, what is available, what it is doing (and the step
+ *   of a long pull or switch), and when it last wrote (its heartbeat, also during those steps);
  * - `log.jsonl` (updater → bot): its events, a few hundred lines at most.
  *
  * Each side treats what the other wrote as data: parsed with a schema, size-bounded.
@@ -40,6 +40,8 @@ export const updaterStatusSchema = z.object({
   deadline: text(40),
   lastError: text(500),
   handled: text(40),
+  /** What a long step is doing right now (downloading, starting the new version), for the admin UI. */
+  step: text(200),
 });
 
 export type UpdaterStatus = z.infer<typeof updaterStatusSchema>;
@@ -126,4 +128,79 @@ export function inWindow(window: string, at: Date): boolean {
   if (start === end) return true;
   const now = at.getUTCHours() * 60 + at.getUTCMinutes();
   return start <= end ? now >= start && now < end : now >= start || now < end;
+}
+
+/**
+ * Database servers (Settings → Databases), also through the shared volume:
+ *
+ * - `databases.json` (bot → updater): which servers ReviewBot wants running, and their memory;
+ * - `databases-status.json` (updater → bot): what each server is doing.
+ *
+ * The updater starts only the kinds below, from these fixed images: nothing in the files names an
+ * image, a command or a mount. A server joins the bot's networks under its `host` name, keeps its
+ * data in memory (tmpfs) and is removed when no longer wanted.
+ */
+export const DATABASE_SERVERS = {
+  postgresql: { label: "PostgreSQL", version: "16", image: "postgres", tag: "16-alpine", host: "reviewbot-postgresql", port: 5432, user: "reviewbot" },
+} as const;
+export type DatabaseServerKind = keyof typeof DATABASE_SERVERS;
+export const DATABASE_SERVER_KINDS = Object.keys(DATABASE_SERVERS) as DatabaseServerKind[];
+
+export const DATABASE_FILES = { wanted: "databases.json", status: "databases-status.json" } as const;
+
+/**
+ * `password`: the server's admin password, random, made and kept by the bot (/data); only the bot
+ * uses it. Pull request code gets a role of its own per database, never this account.
+ */
+const wantedServerSchema = z.object({ wanted: z.boolean(), memoryMb: z.number().int().min(256).max(65_536), password: z.string().regex(/^[a-f0-9]{32,128}$/) });
+export type WantedServer = z.infer<typeof wantedServerSchema>;
+export type WantedServers = Partial<Record<DatabaseServerKind, WantedServer>>;
+
+export const SERVER_STATES = ["absent", "downloading", "starting", "running", "stopping", "error"] as const;
+export type ServerStateName = (typeof SERVER_STATES)[number];
+const serverStatusSchema = z.object({
+  /** `absent`: no container; `downloaded` says whether its image is already there. */
+  state: z.enum(SERVER_STATES).catch("absent"),
+  downloaded: z.boolean().catch(false),
+  /** Bytes of the image once downloaded. */
+  imageSize: z.number().int().min(0).catch(0),
+  step: text(200),
+  error: text(500),
+});
+export type ServerStatus = z.infer<typeof serverStatusSchema>;
+export type ServerStatuses = { updatedAt: string; servers: Partial<Record<DatabaseServerKind, ServerStatus>> };
+
+export const wantedFile = (wanted: WantedServers) => `${JSON.stringify(wanted)}\n`;
+
+/** What ReviewBot wants; unknown kinds and broken entries are dropped. */
+export function parseWanted(raw: string | null): WantedServers {
+  const out: WantedServers = {};
+  if (!raw) return out;
+  try {
+    const value = JSON.parse(raw) as Record<string, unknown>;
+    for (const kind of DATABASE_SERVER_KINDS) {
+      const result = wantedServerSchema.safeParse(value?.[kind]);
+      if (result.success) out[kind] = result.data;
+    }
+  } catch {
+    // Not JSON: nothing is wanted.
+  }
+  return out;
+}
+
+export const serverStatusFile = (statuses: ServerStatuses) => `${JSON.stringify(statuses)}\n`;
+
+export function parseServerStatuses(raw: string | null): ServerStatuses | null {
+  if (!raw) return null;
+  try {
+    const value = JSON.parse(raw) as { updatedAt?: unknown; servers?: Record<string, unknown> };
+    const servers: ServerStatuses["servers"] = {};
+    for (const kind of DATABASE_SERVER_KINDS) {
+      const result = serverStatusSchema.safeParse(value?.servers?.[kind]);
+      if (result.success) servers[kind] = result.data;
+    }
+    return { updatedAt: typeof value?.updatedAt === "string" ? value.updatedAt.slice(0, 40) : "", servers };
+  } catch {
+    return null;
+  }
 }

@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
-import { readJson, writeFileAtomic } from "../util.js";
+import { ansiStripper, readJson, stripAnsi, writeFileAtomic } from "../util.js";
 import type { StageState } from "./scheduler.js";
 
 export type RunStatus = "running" | "merged" | "passed" | "failed" | "error" | "cancelled" | "superseded" | "stale" | "conflict" | "requeued";
@@ -12,13 +12,22 @@ export type StepRun = { name: string; state: StageState; startedAt?: number; fin
 /** How far an AI review got, for the UI. Lines count the batch diffs (what the model must read). */
 export type ReviewProgress = {
   batches: number;
-  /** The batch being reviewed (1-based); equals `batches` when done. */
-  batch: number;
+  /** Batches finished (or reviewed earlier in the run); equals `batches` when done. */
+  batchesDone: number;
+  /** The batches being reviewed now (1-based); batches run in parallel within the review memory budget. */
+  reviewing: number[];
   lines: number;
   /** Lines of the batches whose every line was read. */
   linesRead: number;
   files: number;
   skippedFiles: number;
+  /**
+   * The first part of an incremental retry: only the batches with files that failed last time run,
+   * this many with these lines (batchesDone and linesRead count them). Gone once the rest runs.
+   */
+  retry?: { batches: number; lines: number };
+  /** The rest of a review: batches already reviewed earlier in the run (batchesDone counts them). */
+  earlier?: number;
   verdict?: string;
   blocking?: number;
   comments?: number;
@@ -36,6 +45,11 @@ export type StageRun = {
   finishedAt?: number;
   steps?: StepRun[];
   review?: ReviewProgress;
+  /**
+   * An incremental retry's first part of a review stage (its batches that failed last time), once the
+   * rest runs: startedAt and finishedAt are then the rest's.
+   */
+  firstPart?: { startedAt: number; finishedAt: number; batches: number };
 };
 
 /**
@@ -71,6 +85,19 @@ export type RunRecord = {
   /** Why it ended this way (merged, which stage failed, merge refused because ...). */
   outcome: string;
   stages: StageRun[];
+  /**
+   * The run's databases (made before the first stage, dropped after the last), for the timeline;
+   * absent when it has none. Stages with their own databases show them in their own lane.
+   */
+  databases?: {
+    names: string[];
+    state: "running" | "success" | "error";
+    description: string;
+    startedAt: number;
+    finishedAt?: number;
+    dropStartedAt?: number;
+    dropFinishedAt?: number;
+  };
 };
 
 const LIVE_TAIL_BYTES = 64 * 1024;
@@ -81,6 +108,8 @@ const LIVE_TAIL_BYTES = 64 * 1024;
  */
 export class RunStore extends EventEmitter {
   private readonly runs = new Map<string, RunRecord>();
+  /** Per log being written: its output without terminal escape sequences, even split across chunks. */
+  private readonly strippers = new Map<string, (chunk: string) => string>();
 
   constructor(
     private readonly runsDir: string,
@@ -170,10 +199,14 @@ export class RunStore extends EventEmitter {
     return path.join(this.logsDir, runId, `${stream}.log`);
   }
 
-  /** Appends to a stage (or `job`) log and publishes it live. */
-  appendLog(runId: string, stream: string, text: string): void {
-    if (!text) return;
+  /** Appends to a stage (or `job`) log and publishes it live, without terminal colors. */
+  appendLog(runId: string, stream: string, output: string): void {
     const file = this.logFile(runId, stream);
+    const key = `${runId}/${stream}`;
+    let strip = this.strippers.get(key);
+    if (!strip) this.strippers.set(key, (strip = ansiStripper()));
+    const text = strip(output);
+    if (!text) return;
     mkdirSync(path.dirname(file), { recursive: true });
     appendFileSync(file, text);
     this.emit("log", { runId, stream, text });
@@ -192,12 +225,13 @@ export class RunStore extends EventEmitter {
     } finally {
       closeSync(fd);
     }
-    return { text: buffer.toString("utf8"), size, truncated: size > length };
+    // Logs written before escape sequences were stripped.
+    return { text: stripAnsi(buffer.toString("utf8")), size, truncated: size > length };
   }
 
   readFullLog(runId: string, stream: string): string {
     const file = this.logFile(runId, stream);
-    return existsSync(file) ? readFileSync(file, "utf8") : "";
+    return existsSync(file) ? stripAnsi(readFileSync(file, "utf8")) : "";
   }
 
   logStreams(runId: string): string[] {
@@ -214,6 +248,7 @@ export class RunStore extends EventEmitter {
       this.runs.delete(run.id);
       rmSync(path.join(this.runsDir, `${run.id}.json`), { force: true });
       rmSync(path.join(this.logsDir, run.id), { recursive: true, force: true });
+      for (const key of this.strippers.keys()) if (key.startsWith(`${run.id}/`)) this.strippers.delete(key);
       removed++;
     }
     return removed;

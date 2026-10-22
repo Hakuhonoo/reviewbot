@@ -1,5 +1,5 @@
 import { KeyStore } from "../src/ai/keys.js";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -10,6 +10,7 @@ import { ConfigStore } from "../src/config/store.js";
 import type { Bot } from "../src/core/bot.js";
 import { RunStore } from "../src/core/runs.js";
 import { commandEnv, expandVars } from "../src/stages/command.js";
+import { databaseName } from "../src/core/databases.js";
 import { loadEnv } from "../src/env.js";
 import example from "../examples/node-app.json" with { type: "json" };
 
@@ -99,15 +100,60 @@ describe("environment for pull request code", () => {
     const env = commandEnv(
       {
         env: loadEnv({}),
-        repo: { env: { DATABASE_URL: "postgresql://db/app_${REVIEWBOT_STAGE}", OTHER: "${HOME}" } } as never,
+        repo: { env: { DATABASE_URL: "postgresql://db/app_${REVIEWBOT_STAGE}", OTHER: "${HOME}", PORT: "31${REVIEWBOT_SLOT}0" } } as never,
         stage: { id: "e2e" } as never,
-        job: { repo: "acme/app", number: 3, sha: "abc", baseSha: "def", mergeSha: "m" },
+        job: { repo: "acme/app", number: 3, sha: "abc", baseSha: "def", mergeSha: "m", slot: 2 },
       },
       "/work/tree",
       { env: { NODE_ENV: "production" } }
     );
     expect(env.GH_TOKEN).toBeUndefined();
-    expect(env).toMatchObject({ DATABASE_URL: "postgresql://db/app_e2e", OTHER: "${HOME}", NODE_ENV: "production", REVIEWBOT_PR: "3", REVIEWBOT_WORKSPACE: "/work/tree", CI: "true" });
+    expect(env).toMatchObject({ DATABASE_URL: "postgresql://db/app_e2e", OTHER: "${HOME}", PORT: "3120", NODE_ENV: "production", REVIEWBOT_PR: "3", REVIEWBOT_SLOT: "2", REVIEWBOT_WORKSPACE: "/work/tree", CI: "true" });
     expect(expandVars("${REVIEWBOT_NOPE}", {})).toBe("${REVIEWBOT_NOPE}");
+  });
+});
+
+describe("parallel runs setting", () => {
+  const file = (content?: unknown) => {
+    const f = path.join(mkdtempSync(path.join(os.tmpdir(), "rb-par-")), "config.json");
+    if (content !== undefined) writeFileSync(f, JSON.stringify(content));
+    return f;
+  };
+
+  it("a new configuration checks 5 pull requests at a time", () => {
+    const f = file();
+    expect(new ConfigStore(f).get().settings.maxParallelRuns).toBe(5);
+    expect(JSON.parse(readFileSync(f, "utf8")).settings.maxParallelRuns).toBe(5);
+    expect(parseConfig({}).settings.maxParallelRuns).toBe(5);
+  });
+
+  it("a configuration saved before the setting existed keeps one at a time, and says so in the file", () => {
+    const f = file({ settings: { paused: false, historyLimit: 300 }, repos: [{ repo: "acme/app", env: { DATABASE_URL: "postgresql://db/app" } }] });
+    const config = new ConfigStore(f).get();
+    expect(config.settings.maxParallelRuns).toBe(1);
+    expect(config.settings.historyLimit).toBe(300);
+    expect(JSON.parse(readFileSync(f, "utf8")).settings.maxParallelRuns).toBe(1);
+    // Also one without a settings block.
+    expect(new ConfigStore(file({ repos: [] })).get().settings.maxParallelRuns).toBe(1);
+  });
+
+  it("a value that was chosen stays as it is, also after a restart", () => {
+    const f = file({ settings: { maxParallelRuns: 3 } });
+    const store = new ConfigStore(f);
+    expect(store.get().settings.maxParallelRuns).toBe(3);
+    store.update((c) => {
+      c.settings.maxParallelRuns = 7;
+    });
+    expect(new ConfigStore(f).get().settings.maxParallelRuns).toBe(7);
+  });
+
+  it("the shipped example gets a database per run and a port of its own", () => {
+    const repo = parseConfig(example).repos[0];
+    expect(repo.databases).toEqual([{ id: "main", kind: "postgresql", env: ["DATABASE_URL"] }]);
+    const databaseEnv = { DATABASE_URL: `postgresql://reviewbot:reviewbot@reviewbot-postgresql:5432/${databaseName(repo.repo, 12, "main")}` };
+    const env = commandEnv({ env: loadEnv({}), repo, stage: repo.stages[0], job: { repo: repo.repo, number: 12, sha: "a", baseSha: "b", mergeSha: "m", slot: 3 }, databaseEnv }, "/w", { env: {} });
+    expect(env.DATABASE_URL).toBe("postgresql://reviewbot:reviewbot@reviewbot-postgresql:5432/rb_acme_shop_pr12_main");
+    expect(env.PORT).toBe("30030");
+    expect(env.BASE_URL).toBe("http://localhost:30030");
   });
 });

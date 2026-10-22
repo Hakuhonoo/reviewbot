@@ -7,7 +7,7 @@ import { addressOf, apiFailure, type ApiRequest, type Completion, type Fetch } f
 export async function openAiChat(
   r: ApiRequest,
   fetchImpl: Fetch,
-  options: { preset: string; jsonMode: boolean; tokenField: "max_completion_tokens" | "max_tokens"; temperature: boolean }
+  options: { preset: string; jsonMode: boolean; tokenField: "max_completion_tokens" | "max_tokens"; temperature: boolean; reasoningEffort?: boolean }
 ): Promise<Completion> {
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (r.key) headers.authorization = `Bearer ${r.key}`;
@@ -20,6 +20,7 @@ export async function openAiChat(
     [options.tokenField]: r.provider.maxOutputTokens,
   };
   if (options.temperature) body.temperature = 0;
+  if (options.reasoningEffort && r.provider.reasoning) body.reasoning_effort = r.provider.reasoning;
   if (options.jsonMode) body.response_format = { type: "json_object" };
   const url = addressOf(r.provider, { address: options.preset ? { preset: options.preset } : "required" });
   const res = await fetchImpl(`${url}/chat/completions`, { method: "POST", headers, body: JSON.stringify(body), signal: r.signal });

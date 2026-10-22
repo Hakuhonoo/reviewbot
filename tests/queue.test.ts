@@ -32,7 +32,7 @@ describe("job queue", () => {
     queue.enqueue(job(1, "a"));
     queue.enqueue(job(2, "b"));
     queue.enqueue(job(3, "c"));
-    expect(queue.running).toMatchObject({ number: 1, sha: "a" });
+    expect(queue.running).toMatchObject([{ number: 1, sha: "a" }]);
     expect(queue.waiting.map((j) => j.number)).toEqual([2, 3]);
     for (let i = 0; i < 3; i++) await h.release();
     await queue.idle();
@@ -99,7 +99,7 @@ describe("job queue", () => {
       order.push(`${j.number}@${j.sha}:${j.reason}`);
       if (first) {
         first = false;
-        expect(queue.running?.sha).toBe("a");
+        expect(queue.runningFor(j)?.sha).toBe("a");
         expect(queue.requeue(j, "main moved")).toBe(true);
       }
     });
@@ -137,5 +137,133 @@ describe("job queue", () => {
     await new Promise((r) => setTimeout(r, 5));
     await queue.idle();
     expect(seen).toEqual([2]);
+  });
+
+  it("runs up to the limit at the same time, and starts the next one as soon as one ends", async () => {
+    const h = harness();
+    const queue = new JobQueue(h.work, undefined, undefined, () => 2);
+    for (let n = 1; n <= 4; n++) queue.enqueue(job(n, `s${n}`));
+    expect(queue.running.map((j) => j.number)).toEqual([1, 2]);
+    expect(queue.waiting.map((j) => j.number)).toEqual([3, 4]);
+    await h.release();
+    expect(queue.running.map((j) => j.number)).toEqual([2, 3]);
+    for (let i = 0; i < 3; i++) await h.release();
+    await queue.idle();
+    expect(h.order).toEqual(["1@s1", "2@s2", "3@s3", "4@s4"]);
+    expect(h.maxActive()).toBe(2);
+  });
+
+  it("never checks one pull request twice at once: a newer commit waits, the ones behind it start", async () => {
+    const h = harness();
+    const queue = new JobQueue(h.work, undefined, undefined, () => 5);
+    queue.enqueue(job(1, "a"));
+    expect(queue.enqueue(job(1, "a"))).toBe(false);
+    expect(queue.enqueue(job(1, "a2"))).toBe(true);
+    expect(queue.isSuperseded({ repo: R, number: 1, sha: "a" })).toBe(true);
+    queue.enqueue(job(2, "b"));
+    expect(queue.running.map((j) => `${j.number}@${j.sha}`)).toEqual(["1@a", "2@b"]);
+    expect(queue.waiting.map((j) => j.sha)).toEqual(["a2"]);
+    await h.release();
+    expect(queue.running.map((j) => `${j.number}@${j.sha}`)).toEqual(["2@b", "1@a2"]);
+    await h.release();
+    await h.release();
+    await queue.idle();
+    expect(h.order).toEqual(["1@a", "2@b", "1@a2"]);
+  });
+
+  it("a recheck queued by a running job starts only after that job ended", async () => {
+    const order: string[] = [];
+    let first = true;
+    let overlap = false;
+    const running = new Set<number>();
+    const queue: JobQueue = new JobQueue(async (j) => {
+      if (running.has(j.number)) overlap = true;
+      running.add(j.number);
+      order.push(`${j.number}:${j.reason}`);
+      if (first) {
+        first = false;
+        expect(queue.requeue(j, "main moved")).toBe(true);
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      running.delete(j.number);
+    }, undefined, undefined, () => 3);
+    queue.enqueue(job(4, "a"));
+    await new Promise((r) => setTimeout(r, 5));
+    await queue.idle();
+    expect(order).toEqual(["4:test", "4:main moved"]);
+    expect(overlap).toBe(false);
+  });
+
+  it("reads the limit before every start: raising it starts more at once, lowering it lets the running finish", async () => {
+    const h = harness();
+    let limit = 1;
+    const queue = new JobQueue(h.work, undefined, undefined, () => limit);
+    for (let n = 1; n <= 4; n++) queue.enqueue(job(n, `s${n}`));
+    expect(queue.running).toHaveLength(1);
+    limit = 3;
+    queue.pump();
+    expect(queue.running.map((j) => j.number)).toEqual([1, 2, 3]);
+    limit = 1;
+    queue.pump();
+    expect(queue.running).toHaveLength(3);
+    await h.release();
+    await h.release();
+    expect(queue.running.map((j) => j.number)).toEqual([3]);
+    await h.release();
+    expect(queue.running.map((j) => j.number)).toEqual([4]);
+    await h.release();
+    await queue.idle();
+  });
+
+  it("paused: the running jobs finish, nothing new starts", async () => {
+    const h = harness();
+    const queue = new JobQueue(h.work, undefined, undefined, () => 2);
+    queue.enqueue(job(1, "a"));
+    queue.enqueue(job(2, "b"));
+    queue.enqueue(job(3, "c"));
+    queue.setPaused(true);
+    await h.release();
+    await h.release();
+    await queue.idle();
+    expect(h.order).toEqual(["1@a", "2@b"]);
+    expect(queue.waiting.map((j) => j.number)).toEqual([3]);
+  });
+
+  it("gives each running job the lowest free slot, never one another running job has", async () => {
+    const h = harness();
+    let limit = 3;
+    const queue = new JobQueue(h.work, undefined, undefined, () => limit);
+    for (let n = 1; n <= 5; n++) queue.enqueue(job(n, `s${n}`));
+    expect(queue.running.map((j) => [j.number, j.slot])).toEqual([[1, 0], [2, 1], [3, 2]]);
+    expect(queue.waiting.every((j) => j.slot === undefined)).toBe(true);
+    // #1 ends: #4 takes its slot 0, not a new one.
+    await h.release();
+    expect(queue.running.map((j) => [j.number, j.slot])).toEqual([[2, 1], [3, 2], [4, 0]]);
+    // Lowered while three run: nothing starts until fewer run, and the slots stay unique.
+    limit = 1;
+    await h.release();
+    await h.release();
+    expect(queue.running.map((j) => [j.number, j.slot])).toEqual([[4, 0]]);
+    await h.release();
+    expect(queue.running.map((j) => [j.number, j.slot])).toEqual([[5, 0]]);
+    await h.release();
+    await queue.idle();
+  });
+
+  it("a recheck does not keep the slot of the run that asked for it", async () => {
+    const slots: (number | undefined)[] = [];
+    let first = true;
+    const queue: JobQueue = new JobQueue(async (j) => {
+      slots.push(j.slot);
+      if (first) {
+        first = false;
+        queue.requeue(j, "main moved");
+        expect(queue.waiting[0].slot).toBeUndefined();
+      }
+    }, undefined, undefined, () => 2);
+    queue.enqueue(job(1, "a"));
+    await new Promise((r) => setTimeout(r, 5));
+    await queue.idle();
+    expect(slots).toEqual([0, 0]);
   });
 });

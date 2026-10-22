@@ -19,7 +19,8 @@ if (!providerModule("test-api")) {
     needsKey: true,
     keyHint: "Any test key.",
     maxOutputTokens: true,
-    complete: (r, fetchImpl) => openAiChat(r, fetchImpl, { preset: TEST_API, jsonMode: true, tokenField: "max_completion_tokens", temperature: false }),
+    reasoning: ["low", "high"],
+    complete: (r, fetchImpl) => openAiChat(r, fetchImpl, { preset: TEST_API, jsonMode: true, tokenField: "max_completion_tokens", temperature: false, reasoningEffort: true }),
   });
   // Like a local server: no preset address, no key needed.
   installProvider({

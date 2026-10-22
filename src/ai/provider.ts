@@ -21,6 +21,10 @@ import type { StageContext } from "../stages/types.js";
  * review of a tool provider) lazily from `tools`.
  */
 
+/** How hard a model thinks before it answers, on one scale; a kind maps it to its API (`reasoning`). Empty: the model's default. */
+export const REASONING_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
+export type ReasoningLevel = (typeof REASONING_LEVELS)[number];
+
 export type Completion = { text: string; complete: boolean; finishReason: string };
 
 export type ApiRequest = {
@@ -37,6 +41,7 @@ export type Fetch = (url: string, init: { method: string; headers: Record<string
   ok: boolean;
   status: number;
   text: () => Promise<string>;
+  headers?: { get: (name: string) => string | null };
 }>;
 
 /** One batch for a provider with its own tools. */
@@ -51,6 +56,8 @@ export type ToolReviewInput = {
   changeDir: string;
   batches: number;
   batch: Batch & { patch: string; lines: number };
+  /** Hand it the pid of every process the batch starts: ReviewBot measures their memory (src/core/review-memory.ts). */
+  watchProcess?: (pid: number) => void;
 };
 
 export type ToolReviewer = {
@@ -78,13 +85,21 @@ export type AiProviderModule = {
   keyHint: string;
   /** The answer size limit applies (API providers). */
   maxOutputTokens: boolean;
+  /**
+   * A tool provider: the first estimate (MB) of the memory one batch's process takes, until ReviewBot
+   * has measured enough batches (src/core/review-memory.ts); default DEFAULT_TOOL_BATCH_MEMORY_MB.
+   * An HTTP API batch runs on the provider's machines and takes none of the review memory budget.
+   */
+  batchMemoryMb?: number;
+  /** The reasoning levels this kind can set (`AiProvider.reasoning`); none: it has no such setting. */
+  reasoning?: readonly ReasoningLevel[];
   /** Container env vars with secrets this provider reads: redacted from everything ReviewBot posts. */
   secretEnv?: readonly string[];
   /**
    * Offered on a fresh installation: the installed provider with the lowest `order` that has this
    * becomes the configured default.
    */
-  starter?: { id: string; name: string; model: string };
+  starter?: { id: string; name: string; model: string; reasoning?: ReasoningLevel };
   /** Older configurations this provider takes over (field names of earlier ReviewBot versions). */
   legacy?: {
     /** `settings.reviewModel` (before providers existed) becomes this provider with that model. */
@@ -96,10 +111,38 @@ export type AiProviderModule = {
   tools?: () => Promise<ToolReviewer>;
 };
 
+/** `batchMemoryMb` of a tool provider that does not set it. */
+export const DEFAULT_TOOL_BATCH_MEMORY_MB = 512;
+
+/**
+ * An API that asked to slow down: HTTP 429 (rate limit), 503 or 529 (overloaded). The same request
+ * may be sent again later; `retryAfterMs` is the wait the API named (Retry-After), if any.
+ */
+export class RateLimited extends Error {
+  constructor(
+    message: string,
+    readonly retryAfterMs?: number
+  ) {
+    super(message);
+  }
+}
+
+const SLOW_DOWN = new Set([429, 503, 529]);
+
+/** Retry-After as seconds or an HTTP date, in ms; undefined when missing or unreadable. */
+export function retryAfterMs(value: string | null | undefined, now = Date.now()): number | undefined {
+  if (!value) return undefined;
+  const seconds = Number(value.trim());
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+  const date = Date.parse(value);
+  return Number.isNaN(date) ? undefined : Math.max(0, date - now);
+}
+
 /** Error text from an API, short and without the request (which carries the key in a header only). */
-export async function apiFailure(res: { status: number; text: () => Promise<string> }, name: string): Promise<Error> {
+export async function apiFailure(res: { status: number; text: () => Promise<string>; headers?: { get: (name: string) => string | null } }, name: string): Promise<Error> {
   const body = (await res.text().catch(() => "")).replace(/\s+/g, " ").slice(0, 300);
-  return new Error(`${name} answered HTTP ${res.status}${body ? `: ${body}` : ""}`);
+  const message = `${name} answered HTTP ${res.status}${body ? `: ${body}` : ""}`;
+  return SLOW_DOWN.has(res.status) ? new RateLimited(message, retryAfterMs(res.headers?.get("retry-after"))) : new Error(message);
 }
 
 /** The provider's address: its own, or the preset of its kind. */

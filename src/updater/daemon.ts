@@ -3,9 +3,10 @@ import { hostname } from "node:os";
 import path from "node:path";
 import { updatesSchema, type Updates } from "../config/schema.js";
 import { errorMessage, sleep, writeFileAtomic } from "../util.js";
-import { cloneSpec, Docker, DockerError, recreate, socketRequest, splitRef, type ImageInfo } from "./docker.js";
+import { cloneSpec, Docker, DockerError, recreate, socketRequest, splitRef, type ImageInfo, type PullProgress } from "./docker.js";
 import { FILES, inWindow, MAX_TEXT, parseRequest, parseSettings, readTail, type UpdaterStateName } from "./protocol.js";
 import { registryAuth } from "./registry.js";
+import { DATABASE_TICK_MS, DatabaseKeeper } from "./databases.js";
 
 /**
  * `reviewbot updater`: the self-updater, in its own container from the same image, with the Docker
@@ -48,6 +49,18 @@ type Image = { id: string; version: string };
 const iso = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
 const clip = (text: string) => text.replace(/[\u0000-\u001f]+/g, " ").slice(0, MAX_TEXT);
 const shortId = (id: string) => id.replace(/^sha256:/, "").slice(0, 12);
+const mb = (bytes: number) => `${Math.round(bytes / 1e6)} MB`;
+/** How often a step that changes all the time (a pull's bytes) rewrites the status. */
+const STEP_WRITE_MS = 1_000;
+/** How long the switch is announced before ReviewBot stops: more than ReviewBot's status poll. */
+export const ANNOUNCE_MS = 8_000;
+
+/** A pull's progress in words; "" before any layer reports. */
+export function pullStep(p: PullProgress): string {
+  if (p.phase === "waiting") return "";
+  if (p.phase === "extracting") return `unpacking the image (${p.done} of ${p.layers} layers ready)`;
+  return p.total ? `downloading the image: ${mb(p.current)} of ${mb(p.total)}` : "downloading the image";
+}
 
 export class UpdaterDaemon {
   state: UpdaterStateName = "starting";
@@ -65,10 +78,14 @@ export class UpdaterDaemon {
   /** An image that failed to come up: not tried again automatically, only on "Update now". */
   private failed = "";
   private moveSelfAfter = 0;
+  /** An image the updater's copy did not take over on: the updater does not move to it again. */
+  private selfFailed = "";
   private settings: Updates;
   /** Image configs by id, kept while Docker still has them (see cloneSpec), also in images.json. */
   private configs = new Map<string, ImageInfo>();
   private removeAfter = 0;
+  private step = "";
+  private stepWritten = 0;
 
   constructor(private readonly d: DaemonDeps) {
     this.settings = d.fallback;
@@ -89,16 +106,20 @@ export class UpdaterDaemon {
     }
   }
 
-  /** Once at start: a copy that replaced an older updater takes over its name. */
-  async start(): Promise<void> {
+  /**
+   * Once at start: a copy that replaced an older updater takes over its name, once it has shown it
+   * can check for updates. False: it could not, stopped itself and leaves the work to the older one.
+   */
+  async start(): Promise<boolean> {
     try {
       for (const image of JSON.parse(readTail(this.file(IMAGES)) ?? "[]") as ImageInfo[]) if (image?.Id) this.configs.set(image.Id, image);
     } catch {
       // A broken cache only costs the exact split (cloneSpec falls back).
     }
-    await this.adoptName();
     this.loadSettings();
+    if (!(await this.adoptName())) return false;
     this.log("info", `watching ${this.ref} for container ${this.d.container}, every ${this.settings.intervalMinutes} min`);
+    return true;
   }
 
   async tick(): Promise<void> {
@@ -205,7 +226,11 @@ export class UpdaterDaemon {
     this.lastCheckAt = this.d.now();
     const { repo, tag } = splitRef(this.ref);
     try {
-      await this.d.docker.pull(repo, tag, this.d.auth(repo));
+      this.setStep(`asking the registry for ${this.ref}`);
+      await this.d.docker.pull(repo, tag, this.d.auth(repo), (progress) => {
+        const step = pullStep(progress);
+        if (step) this.setStep(step, false);
+      });
       const found = await this.d.docker.inspectImage(this.ref);
       if (!found) throw new Error(`${this.ref} is missing after the pull`);
       const image = (await this.imageInfo(found.Id)) ?? found;
@@ -223,13 +248,34 @@ export class UpdaterDaemon {
       this.lastError = clip(`pull of ${this.ref} failed (registry login missing or expired? see README): ${errorMessage(error)}`);
       this.log("error", this.lastError);
     }
+    this.step = "";
+  }
+
+  /**
+   * Shows what a long step does, and keeps the heartbeat going while it runs. `now`: write it at
+   * once; otherwise (a pull's progress, many times a second) at most every STEP_WRITE_MS.
+   */
+  private setStep(step: string, now = true) {
+    if (step === this.step) return;
+    this.step = step;
+    if (!now) {
+      const t = this.d.now();
+      if (t - this.stepWritten < STEP_WRITE_MS) return;
+      this.stepWritten = t;
+    }
+    this.writeStatus();
   }
 
   private async switchOver() {
     this.state = "updating";
+    this.step = "";
     this.writeStatus();
     const before = this.current;
     this.log("info", `replacing ${this.d.container} with ${this.ref}`);
+    // ReviewBot reads the status every few seconds (src/updater/channel.ts): it tells the open admin
+    // pages that the restart comes before it is stopped, not after.
+    this.setStep("ReviewBot restarts in a few seconds");
+    await this.d.sleep(ANNOUNCE_MS);
     try {
       await recreate(this.d.docker, this.d.container, this.ref, {
         imageInfo: (id) => this.imageInfo(id),
@@ -238,6 +284,7 @@ export class UpdaterDaemon {
         stopSeconds: 30,
         sleep: this.d.sleep,
         now: this.d.now,
+        progress: (step) => this.setStep(step),
       });
       this.log("ok", `updated to ${this.latest.version || shortId(this.latest.id)}`);
       this.lastError = "";
@@ -251,6 +298,7 @@ export class UpdaterDaemon {
       this.failed = this.latest.id;
       this.state = "error";
     }
+    this.step = "";
     this.waitingSince = 0;
     this.force = false;
     this.current = await this.image(this.d.container);
@@ -259,10 +307,12 @@ export class UpdaterDaemon {
   /**
    * After ReviewBot runs the new image, the updater follows: it starts a copy of itself on that
    * image (`<name>-next`), which removes this container and takes its name (adoptName). If the copy
-   * does not get that far, this one keeps running and tries again later.
+   * could not start, this one tries again later. A copy still there at the next try did not take
+   * over (it could not check for updates, or does not run): it is removed, and this one stays on its
+   * image until a newer one comes.
    */
   private async moveSelf() {
-    if (!this.d.self || !this.latest.id || this.latest.id !== this.current?.id || this.d.now() < this.moveSelfAfter) return;
+    if (!this.d.self || !this.latest.id || this.latest.id !== this.current?.id || this.latest.id === this.selfFailed || this.d.now() < this.moveSelfAfter) return;
     const self = await this.d.docker.inspectContainer(this.d.self);
     if (!self || self.Image === this.latest.id) return;
     this.moveSelfAfter = this.d.now() + 10 * 60_000;
@@ -270,6 +320,11 @@ export class UpdaterDaemon {
     try {
       const stale = await this.d.docker.inspectContainer(`${name}${NEXT}`);
       if (stale) await this.d.docker.remove(stale.Id);
+      if (stale?.Image === this.latest.id) {
+        this.selfFailed = this.latest.id;
+        this.log("error", `the updater on ${this.latest.version || shortId(this.latest.id)} did not take over; this one stays on ${(await this.version(self.Image)) || shortId(self.Image)} until a newer image`);
+        return;
+      }
       const id = await this.d.docker.create(`${name}${NEXT}`, cloneSpec(self, await this.imageInfo(self.Image), this.ref, await this.imageInfo(this.latest.id)));
       this.log("info", `moving the updater to ${this.latest.version || shortId(this.latest.id)}`);
       await this.d.docker.start(id);
@@ -313,16 +368,37 @@ export class UpdaterDaemon {
     if (keep.length !== ids.length) this.toRemove(keep);
   }
 
-  private async adoptName() {
-    if (!this.d.self) return;
+  /**
+   * A copy (`<name>-next`) first checks for updates once, as the older updater would; only when
+   * that works does it remove the older updater and take its name. Otherwise it stops itself, and
+   * the older updater keeps running (and does not move to this image again, see moveSelf).
+   */
+  private async adoptName(): Promise<boolean> {
+    if (!this.d.self) return true;
     const self = await this.d.docker.inspectContainer(this.d.self);
     const name = self?.Name.replace(/^\//, "") ?? "";
-    if (!self || !name.endsWith(NEXT)) return;
+    if (!self || !name.endsWith(NEXT)) return true;
+    const version = (await this.version(self.Image)) || shortId(self.Image);
+    this.current = await this.image(this.d.container);
+    await this.check();
+    if (!this.lastCheckOk) {
+      this.log("error", `the updater on ${version} could not check for updates; the previous updater keeps running`);
+      // Stopped by Docker, its restart policy does not bring it back; if Docker refuses, the process
+      // exits (runUpdater) and the previous updater removes this copy at its next try.
+      try {
+        await this.d.docker.stop(self.Id, 10);
+      } catch (error) {
+        this.log("error", `could not stop this copy: ${errorMessage(error)}`);
+      }
+      return false;
+    }
+    this.nextCheck = this.d.now() + this.settings.intervalMinutes * 60_000;
     const canonical = name.slice(0, -NEXT.length);
     const old = await this.d.docker.inspectContainer(canonical);
     if (old) await this.d.docker.remove(old.Id);
     await this.d.docker.rename(self.Id, canonical);
-    this.log("ok", `the updater now runs ${(await this.version(self.Image)) || shortId(self.Image)}`);
+    this.log("ok", `the updater now runs ${version}`);
+    return true;
   }
 
   private writeStatus() {
@@ -338,6 +414,7 @@ export class UpdaterDaemon {
       deadline: this.waitingSince ? iso(this.waitingSince + this.settings.maxWaitMinutes * 60_000) : "",
       lastError: this.lastError,
       handled: this.handled,
+      step: this.step,
     };
     writeFileAtomic(this.file(FILES.status), `${JSON.stringify(status)}\n`, 0o600);
   }
@@ -367,10 +444,12 @@ export async function runUpdater(env: NodeJS.ProcessEnv = process.env): Promise<
   const url = env.REVIEWBOT_URL || "http://reviewbot:8080";
   const configDir = env.DOCKER_CONFIG || "/root/.docker";
   const stateDir = env.UPDATER_STATE || "/state";
+  const docker = new Docker(socketRequest(env.DOCKER_SOCKET || "/var/run/docker.sock"));
+  const container = env.REVIEWBOT_CONTAINER || "reviewbot";
   const daemon = new UpdaterDaemon({
-    docker: new Docker(socketRequest(env.DOCKER_SOCKET || "/var/run/docker.sock")),
+    docker,
     stateDir,
-    container: env.REVIEWBOT_CONTAINER || "reviewbot",
+    container,
     defaultImage: env.REVIEWBOT_IMAGE || "ghcr.io/hakuhonoo/reviewbot:latest",
     self: env.UPDATER_SELF ?? hostname(),
     auth: (repo) => registryAuth(configDir, repo),
@@ -381,7 +460,24 @@ export async function runUpdater(env: NodeJS.ProcessEnv = process.env): Promise<
     fallback,
   });
   for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, () => process.exit(0));
-  await daemon.start().catch((error) => daemon.log("error", `start: ${errorMessage(error)}`));
+  const started = await daemon.start().catch((error) => {
+    daemon.log("error", `start: ${errorMessage(error)}`);
+    return true;
+  });
+  // A copy that could not take over has asked Docker to stop it; this is in case that failed.
+  if (!started) process.exit(1);
+  // The database servers have a loop of their own: a download must not hold up an update, nor the other way.
+  const keeper = new DatabaseKeeper({ docker, stateDir, container, now: Date.now, log: (level, text) => daemon.log(level, text) });
+  void (async () => {
+    for (;;) {
+      try {
+        await keeper.tick();
+      } catch (error) {
+        daemon.log("error", `databases: ${errorMessage(error)}`);
+      }
+      await sleep(DATABASE_TICK_MS);
+    }
+  })();
   for (;;) {
     try {
       await daemon.tick();

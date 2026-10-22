@@ -1,4 +1,5 @@
 import { request as httpRequest } from "node:http";
+import { StringDecoder } from "node:string_decoder";
 
 /**
  * A small Docker Engine API client over the daemon's socket, for the updater only (the bot process
@@ -7,12 +8,18 @@ import { request as httpRequest } from "node:http";
  */
 
 export type DockerResponse = { status: number; text: string };
-export type DockerRequestOptions = { body?: unknown; headers?: Record<string, string>; timeoutMs?: number };
+export type DockerRequestOptions = {
+  body?: unknown;
+  headers?: Record<string, string>;
+  timeoutMs?: number;
+  /** Called with the response body as it arrives (a pull's progress stream). */
+  onData?: (text: string) => void;
+};
 export type DockerRequest = (method: string, path: string, options?: DockerRequestOptions) => Promise<DockerResponse>;
 
 /** Requests over a unix socket (or a Windows named pipe such as //./pipe/docker_engine). */
 export function socketRequest(socketPath: string): DockerRequest {
-  return (method, path, { body, headers, timeoutMs = 60_000 } = {}) =>
+  return (method, path, { body, headers, timeoutMs = 60_000, onData } = {}) =>
     new Promise((resolve, reject) => {
       const data = body === undefined ? undefined : JSON.stringify(body);
       const req = httpRequest(
@@ -25,7 +32,11 @@ export function socketRequest(socketPath: string): DockerRequest {
         },
         (res) => {
           const chunks: Buffer[] = [];
-          res.on("data", (c: Buffer) => chunks.push(c));
+          const decoder = new StringDecoder("utf8");
+          res.on("data", (c: Buffer) => {
+            chunks.push(c);
+            if (onData) onData(decoder.write(c));
+          });
           res.on("end", () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") }));
           res.on("error", reject);
         }
@@ -116,9 +127,23 @@ export class Docker {
     return this.optional(`/images/${encodeURIComponent(ref)}/json`);
   }
 
-  /** Pulls `repo:tag`. The API answers 200 and reports a failure inside the progress stream. */
-  async pull(repo: string, tag: string, registryAuth?: string): Promise<void> {
-    const text = await this.call("POST", `/images/create?${q({ fromImage: repo, tag })}`, { headers: registryAuth ? { "X-Registry-Auth": registryAuth } : {}, timeoutMs: 30 * 60_000 });
+  /**
+   * Pulls `repo:tag`. The API answers 200 and reports a failure inside the progress stream;
+   * `onProgress` hears how far the download is while it runs.
+   */
+  async pull(repo: string, tag: string, registryAuth?: string, onProgress?: (progress: PullProgress) => void): Promise<void> {
+    const tracker = new PullTracker();
+    let partial = "";
+    const onData = onProgress
+      ? (chunk: string) => {
+          const lines = (partial + chunk).split("\n");
+          partial = lines.pop() ?? "";
+          let changed = false;
+          for (const line of lines) changed = tracker.add(line) || changed;
+          if (changed) onProgress(tracker.progress());
+        }
+      : undefined;
+    const text = await this.call("POST", `/images/create?${q({ fromImage: repo, tag })}`, { headers: registryAuth ? { "X-Registry-Auth": registryAuth } : {}, timeoutMs: 30 * 60_000, onData });
     for (const line of text.split("\n")) {
       if (!line.trim()) continue;
       try {
@@ -152,6 +177,68 @@ export class Docker {
 
   async removeImage(id: string): Promise<void> {
     await this.call("DELETE", `/images/${encodeURIComponent(id)}`);
+  }
+}
+
+export type PullProgress = {
+  /** `downloading` while any layer is, then `extracting`; `waiting` before a layer reports. */
+  phase: "waiting" | "downloading" | "extracting";
+  /** Bytes of the layers that report a size. */
+  current: number;
+  total: number;
+  /** Layers to fetch, and those done (already present ones count as done). */
+  layers: number;
+  done: number;
+};
+
+type Layer = { current: number; total: number; downloaded: boolean; extracting: boolean; done: boolean; present: boolean };
+
+/** Follows a pull's progress stream (one JSON object per line), layer by layer. */
+export class PullTracker {
+  private layers = new Map<string, Layer>();
+
+  /** Takes one line; whether the progress changed. Lines that are not progress are ignored. */
+  add(line: string): boolean {
+    let event: { id?: unknown; status?: unknown; progressDetail?: { current?: unknown; total?: unknown } };
+    try {
+      event = JSON.parse(line);
+    } catch {
+      return false;
+    }
+    if (!event || typeof event.id !== "string" || typeof event.status !== "string") return false;
+    const status = event.status;
+    // "Pulling from …" and the digest lines carry the tag as id, not a layer.
+    if (!/^(Pulling fs layer|Waiting|Downloading|Verifying Checksum|Download complete|Extracting|Pull complete|Already exists)$/.test(status)) return false;
+    const layer = this.layers.get(event.id) ?? { current: 0, total: 0, downloaded: false, extracting: false, done: false, present: false };
+    this.layers.set(event.id, layer);
+    const current = Number(event.progressDetail?.current);
+    const total = Number(event.progressDetail?.total);
+    if (status === "Downloading") {
+      if (Number.isFinite(current) && current >= 0) layer.current = current;
+      if (Number.isFinite(total) && total > 0) layer.total = total;
+    } else if (status === "Verifying Checksum" || status === "Download complete") {
+      layer.downloaded = true;
+    } else if (status === "Extracting") {
+      layer.downloaded = true;
+      layer.extracting = true;
+    } else if (status === "Pull complete" || status === "Already exists") {
+      layer.downloaded = true;
+      layer.done = true;
+      layer.present = status === "Already exists";
+    }
+    if (layer.downloaded && layer.total) layer.current = layer.total;
+    return true;
+  }
+
+  progress(): PullProgress {
+    const layers = [...this.layers.values()];
+    const current = layers.reduce((sum, l) => sum + l.current, 0);
+    const total = layers.reduce((sum, l) => sum + l.total, 0);
+    const done = layers.filter((l) => l.done).length;
+    // Layers already there are not part of the download (all of them: the image is up to date).
+    const fetched = layers.filter((l) => !l.present);
+    const phase = fetched.every((l) => !l.current && !l.downloaded) ? "waiting" : fetched.every((l) => l.downloaded) ? "extracting" : "downloading";
+    return { phase, current, total, layers: layers.length, done };
   }
 }
 
@@ -232,6 +319,8 @@ export type RecreateOptions = {
   stopSeconds: number;
   sleep: (ms: number) => Promise<void>;
   now: () => number;
+  /** Hears each step, for the admin UI; also called every poll while waiting for the new container. */
+  progress?: (step: string) => void;
 };
 
 /**
@@ -247,16 +336,21 @@ export async function recreate(docker: Docker, name: string, image: string, opti
   const backup = `${name}-previous`;
   const stale = await docker.inspectContainer(backup);
   if (stale) await docker.remove(stale.Id);
+  const progress = options.progress ?? (() => undefined);
+  progress("stopping the running version");
   await docker.stop(old.Id, options.stopSeconds);
   let renamed = false;
   let created = "";
   try {
     await docker.rename(old.Id, backup);
     renamed = true;
+    progress("starting the new version");
     created = await docker.create(name, spec);
     await docker.start(created);
-    const deadline = options.now() + options.timeoutMs;
+    const started = options.now();
+    const deadline = started + options.timeoutMs;
     while (!(await options.healthy(created))) {
+      progress(`waiting for the new version to answer (${Math.round((options.now() - started) / 1000)}s)`);
       const info = await docker.inspectContainer(created);
       const state = info?.State;
       // With a restart policy a crashing container restarts instead of staying stopped.
@@ -268,6 +362,7 @@ export async function recreate(docker: Docker, name: string, image: string, opti
     }
   } catch (error) {
     // Each step on its own: whatever fails, the old container is started again.
+    progress("the new version did not come up: starting the previous one again");
     if (created) await docker.remove(created).catch(() => undefined);
     if (renamed) await docker.rename(old.Id, name).catch(() => undefined);
     try {

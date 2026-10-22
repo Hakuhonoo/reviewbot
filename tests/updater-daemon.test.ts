@@ -2,8 +2,8 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { UpdaterDaemon, type DaemonDeps } from "../src/updater/daemon.js";
-import { cloneSpec, Docker, DockerError, recreate, splitRef, type ContainerInfo, type DockerRequest, type ImageInfo } from "../src/updater/docker.js";
+import { ANNOUNCE_MS, pullStep, UpdaterDaemon, type DaemonDeps } from "../src/updater/daemon.js";
+import { cloneSpec, Docker, DockerError, PullTracker, recreate, splitRef, type ContainerInfo, type DockerRequest, type ImageInfo, type PullProgress } from "../src/updater/docker.js";
 import { parseLog, parseStatus, requestFile, settingsFile } from "../src/updater/protocol.js";
 import { encodeAuth, registryAuth, registryOf, saveLogin } from "../src/updater/registry.js";
 import { updatesSchema, type Updates } from "../src/config/schema.js";
@@ -34,6 +34,8 @@ class FakeDocker {
   removed: string[] = [];
   failRename = (_to: string) => false;
   failStart = (_name: string) => false;
+  /** Runs inside a pull, with the progress callback the updater passed. */
+  duringPull = (_progress: (p: PullProgress) => void) => undefined as void;
   private seq = 0;
 
   addImage(id: string, version: string, ...refs: string[]) {
@@ -75,8 +77,9 @@ class FakeDocker {
     const i = this.images.get(ref);
     return i ? structuredClone(i) : null;
   }
-  async pull(repo: string, tag: string, auth?: string) {
+  async pull(repo: string, tag: string, auth?: string, onProgress?: (p: PullProgress) => void) {
     this.calls.push(`pull ${repo}:${tag}${auth ? " (auth)" : ""}`);
+    this.duringPull(onProgress ?? (() => undefined));
     if (this.pullError) throw new Error(this.pullError);
     const image = this.remote.get(`${repo}:${tag}`);
     if (!image) throw new Error("manifest unknown");
@@ -366,6 +369,87 @@ describe("updater daemon", () => {
     expect(JSON.parse(readFileSync(path.join(h.stateDir, "remove.json"), "utf8"))).toEqual([]);
   });
 
+  it("reports the steps of a pull and of the switch while they run, and clears them after", async () => {
+    const h = harness();
+    const pulling: string[] = [];
+    const downloading = (current: number): PullProgress => ({ phase: "downloading", current, total: 450e6, layers: 3, done: 1 });
+    h.docker.duringPull = (progress) => {
+      pulling.push(h.status().step);
+      progress(downloading(120e6));
+      pulling.push(h.status().step);
+      // Within a second: not written again (a pull reports many times a second)…
+      progress(downloading(130e6));
+      pulling.push(h.status().step);
+      // …later it is, which also keeps the heartbeat going.
+      h.clock.now += 1_000;
+      progress(downloading(300e6));
+      pulling.push(`${h.status().step} @ ${h.status().updatedAt}`);
+    };
+    // What the status says at each Docker call of the switch.
+    const switching: string[] = [];
+    const push = h.docker.calls.push.bind(h.docker.calls);
+    h.docker.calls.push = (...calls: string[]) => {
+      for (const call of calls) if (/^(stop|create|start) reviewbot$|^create reviewbot /.test(call)) switching.push(`${call}: ${h.status().state} / ${h.status().step}`);
+      return push(...calls);
+    };
+    let answers = 0;
+    h.deps.healthy = async () => ++answers > 1;
+    await h.daemon.start();
+    await h.daemon.tick();
+
+    expect(pulling).toEqual([
+      `asking the registry for ${REPO}:latest`,
+      "downloading the image: 120 MB of 450 MB",
+      "downloading the image: 120 MB of 450 MB",
+      "downloading the image: 300 MB of 450 MB @ 2026-10-19T09:00:01Z",
+    ]);
+    expect(switching).toEqual([
+      "stop reviewbot: updating / stopping the running version",
+      `create reviewbot ${REPO}:latest: updating / starting the new version`,
+      "start reviewbot: updating / starting the new version",
+    ]);
+    expect(h.docker.byName("reviewbot")!.Image).toBe("sha256:new");
+    expect(h.status()).toMatchObject({ state: "idle", step: "" });
+  });
+
+  it("announces the switch for longer than ReviewBot's status poll before it stops ReviewBot", async () => {
+    const h = harness();
+    const seen: string[] = [];
+    h.deps.sleep = async (ms) => {
+      seen.push(`${ms} ms: ${h.status().state} / ${h.status().step} / ${h.docker.byName("reviewbot")!.State!.Status}`);
+      h.clock.now += ms;
+    };
+    await h.daemon.start();
+    await h.daemon.tick();
+    expect(seen[0]).toBe(`${ANNOUNCE_MS} ms: updating / ReviewBot restarts in a few seconds / running`);
+    expect(ANNOUNCE_MS).toBeGreaterThan(2 * 3_000);
+    expect(h.docker.byName("reviewbot")!.Image).toBe("sha256:new");
+  });
+
+  it("names the wait for the new version, and the rollback, as steps", async () => {
+    const h = harness();
+    h.clock.healthy = false;
+    const steps: string[] = [];
+    h.deps.sleep = async (ms) => {
+      steps.push(h.status().step);
+      h.clock.now += ms;
+    };
+    let rollback = "";
+    const push = h.docker.calls.push.bind(h.docker.calls);
+    h.docker.calls.push = (...calls: string[]) => {
+      if (calls.includes("remove reviewbot")) rollback = h.status().step;
+      return push(...calls);
+    };
+    await h.daemon.start();
+    await h.daemon.tick();
+    expect(steps[0]).toBe("ReviewBot restarts in a few seconds");
+    expect(steps[1]).toBe("waiting for the new version to answer (0s)");
+    expect(steps.at(-1)).toBe("waiting for the new version to answer (8s)");
+    expect(rollback).toBe("the new version did not come up: starting the previous one again");
+    expect(h.docker.byName("reviewbot")!.Id).toBe(h.bot);
+    expect(h.status()).toMatchObject({ state: "error", step: "" });
+  });
+
   it("then moves itself to the new image: the copy takes over its name", async () => {
     const h = harness();
     await h.daemon.start();
@@ -377,10 +461,81 @@ describe("updater daemon", () => {
     expect(next.State!.Running).toBe(true);
 
     const copy = new UpdaterDaemon({ ...h.deps, self: next.Id.slice(0, 12) });
-    await copy.start();
+    h.docker.calls.length = 0;
+    expect(await copy.start()).toBe(true);
+    // It checked for updates before it removed the older updater.
+    expect(h.docker.calls).toEqual([`pull ${REPO}:latest (auth)`, "remove reviewbot-updater", "rename reviewbot-updater-next reviewbot-updater"]);
     expect(h.docker.byName("reviewbot-updater")!.Id).toBe(next.Id);
     expect([...h.docker.containers.values()].map((c) => c.Name).sort()).toEqual(["/reviewbot", "/reviewbot-updater"]);
     expect(h.log()).toContain("the updater now runs 1.1.0");
+    // Its first tick does not pull again.
+    h.docker.calls.length = 0;
+    await copy.tick();
+    expect(h.docker.calls.filter((c) => c.startsWith("pull"))).toEqual([]);
+  });
+
+  it("a copy that cannot check for updates stops itself, and the older updater stays until a newer image", async () => {
+    const h = harness();
+    await h.daemon.start();
+    await h.daemon.tick();
+    await h.daemon.tick();
+    const next = h.docker.byName("reviewbot-updater-next")!;
+    const old = h.docker.byName("reviewbot-updater")!;
+
+    h.docker.pullError = "unauthorized";
+    const copy = new UpdaterDaemon({ ...h.deps, self: next.Id.slice(0, 12) });
+    expect(await copy.start()).toBe(false);
+    expect(h.docker.byName("reviewbot-updater")!.Id).toBe(old.Id);
+    expect(h.docker.byName("reviewbot-updater-next")!.State).toMatchObject({ Running: false, Status: "exited" });
+    expect(h.log()).toContain("the updater on 1.1.0 could not check for updates; the previous updater keeps running");
+
+    // The older one keeps working; at its next try it removes the copy and does not move to that image again.
+    h.docker.pullError = "";
+    h.minutes(10);
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot-updater-next")).toBeUndefined();
+    expect(h.log()).toContain("the updater on 1.1.0 did not take over; this one stays on 1.0.0 until a newer image");
+    h.minutes(30);
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot-updater-next")).toBeUndefined();
+    expect(h.docker.byName("reviewbot-updater")!.Id).toBe(old.Id);
+
+    // A newer image: ReviewBot moves to it, and the updater tries again.
+    h.docker.remote.set(`${REPO}:latest`, { Id: "sha256:newer", Config: imageConfig("1.2.0") });
+    h.request("e1", "check");
+    await h.daemon.tick();
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot")!.Image).toBe("sha256:newer");
+    expect(h.docker.byName("reviewbot-updater-next")!.Image).toBe("sha256:newer");
+  });
+
+  it("a copy that cannot check, and that Docker refuses to stop, still does not carry on", async () => {
+    const h = harness();
+    await h.daemon.start();
+    await h.daemon.tick();
+    await h.daemon.tick();
+    const next = h.docker.byName("reviewbot-updater-next")!;
+    h.docker.pullError = "unauthorized";
+    h.docker.stop = async () => {
+      throw new DockerError(500, "stop refused");
+    };
+    const copy = new UpdaterDaemon({ ...h.deps, self: next.Id.slice(0, 12) });
+    expect(await copy.start()).toBe(false);
+    expect(h.log()).toContain("could not stop this copy: stop refused");
+    expect(h.docker.byName("reviewbot-updater")).toBeDefined();
+  });
+
+  it("a copy that never takes over (it does not run) is removed at the next try", async () => {
+    const h = harness();
+    h.docker.failStart = (name) => name === "reviewbot-updater-next";
+    await h.daemon.start();
+    await h.daemon.tick();
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot-updater-next")!.State!.Status).toBe("restarting");
+    h.minutes(10);
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot-updater-next")).toBeUndefined();
+    expect(h.log()).toContain("the updater on 1.1.0 did not take over; this one stays on 1.0.0 until a newer image");
   });
 });
 
@@ -441,6 +596,38 @@ describe("docker helpers", () => {
     await expect(
       recreate(new FakeDocker() as unknown as Docker, "reviewbot", "img:2", { imageInfo: async () => null, healthy: async () => true, timeoutMs: 1, stopSeconds: 1, sleep: async () => undefined, now: Date.now })
     ).rejects.toThrow(/no container reviewbot/);
+  });
+
+  it("follows a pull's progress layer by layer", () => {
+    const tracker = new PullTracker();
+    const feed = (...events: object[]) => events.map((e) => tracker.add(JSON.stringify(e)));
+    expect(feed({ status: "Pulling from acme/reviewbot", id: "latest" })).toEqual([false]);
+    expect(tracker.add("not json")).toBe(false);
+    feed({ status: "Already exists", id: "a" }, { status: "Pulling fs layer", id: "b" }, { status: "Pulling fs layer", id: "c" });
+    expect(tracker.progress()).toEqual({ phase: "waiting", current: 0, total: 0, layers: 3, done: 1 });
+    expect(pullStep(tracker.progress())).toBe("");
+    feed({ status: "Downloading", id: "b", progressDetail: { current: 50e6, total: 100e6 } }, { status: "Downloading", id: "c", progressDetail: { current: 10e6, total: 300e6 } });
+    expect(pullStep(tracker.progress())).toBe("downloading the image: 60 MB of 400 MB");
+    feed({ status: "Download complete", id: "b" });
+    expect(tracker.progress()).toMatchObject({ phase: "downloading", current: 110e6, total: 400e6 });
+    feed({ status: "Download complete", id: "c" }, { status: "Extracting", id: "b", progressDetail: { current: 1, total: 100e6 } }, { status: "Pull complete", id: "b" });
+    expect(pullStep(tracker.progress())).toBe("unpacking the image (2 of 3 layers ready)");
+  });
+
+  it("a pull reports progress from the stream as it arrives, lines split across chunks included", async () => {
+    const stream = [
+      '{"status":"Pulling fs layer","id":"b"}\n{"status":"Downloading","id":"b","progressDetail":{"curr',
+      'ent":5000000,"total":10000000}}\n',
+      '{"status":"Download complete","id":"b"}\n{"status":"Pull complete","id":"b"}\n{"status":"Status: Downloaded newer image"}\n',
+    ];
+    const send: DockerRequest = async (_method, _p, options) => {
+      for (const chunk of stream) options?.onData?.(chunk);
+      return { status: 200, text: stream.join("") };
+    };
+    const seen: string[] = [];
+    await new Docker(send).pull("ghcr.io/acme/reviewbot", "latest", undefined, (p) => seen.push(`${p.phase} ${p.current}/${p.total}`));
+    // One call per chunk that changed something.
+    expect(seen).toEqual(["waiting 0/0", "downloading 5000000/10000000", "extracting 10000000/10000000"]);
   });
 
   it("the API client reports errors from the message and from a pull's progress stream", async () => {

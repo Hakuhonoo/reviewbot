@@ -52,26 +52,45 @@ export async function runCommandStage(ctx: StageContext, stage: CommandStage): P
   return { state: "success", description: `Passed in ${minutes} min` };
 }
 
+/** The first port of a run's slot: ports 30000 + 10 × slot … + 9 belong to that run alone. */
+export const slotPort = (slot: number, index = 0) => 30_000 + slot * 10 + index;
+
+/** Where runner commands run: a stage's steps. */
+export type RunnerScope = Pick<StageContext, "env" | "repo" | "job"> & { stageId: string };
+
 /** The only environment pull request code gets. */
-export function commandEnv(ctx: Pick<StageContext, "env" | "repo" | "stage" | "job">, workspace: string, step: Pick<Step, "env">): NodeJS.ProcessEnv {
+export function commandEnv(ctx: Pick<StageContext, "env" | "repo" | "stage" | "job" | "databaseEnv">, workspace: string, step: Pick<Step, "env">): NodeJS.ProcessEnv {
+  // The databases' addresses are between the repository env and the step's: a step can still override them.
+  return runnerEnv({ ...ctx, stageId: ctx.stage.id }, workspace, [ctx.databaseEnv ?? {}, step.env]);
+}
+
+/**
+ * The allowlisted environment of a runner command: the basics, the `REVIEWBOT_*` values, the
+ * repository env and then `layers` (later wins), with `${REVIEWBOT_*}` placeholders expanded.
+ */
+export function runnerEnv(scope: RunnerScope, workspace: string, layers: readonly Record<string, string>[], extraVars: Record<string, string> = {}): NodeJS.ProcessEnv {
   const vars: Record<string, string> = {
-    REVIEWBOT_REPO: ctx.job.repo,
-    REVIEWBOT_PR: String(ctx.job.number),
-    REVIEWBOT_SHA: ctx.job.sha,
-    REVIEWBOT_BASE_SHA: ctx.job.baseSha,
-    REVIEWBOT_STAGE: ctx.stage.id,
+    REVIEWBOT_REPO: scope.job.repo,
+    REVIEWBOT_PR: String(scope.job.number),
+    REVIEWBOT_SHA: scope.job.sha,
+    REVIEWBOT_BASE_SHA: scope.job.baseSha,
+    REVIEWBOT_STAGE: scope.stageId,
+    REVIEWBOT_SLOT: String(scope.job.slot),
+    REVIEWBOT_PORT: String(slotPort(scope.job.slot)),
+    ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`REVIEWBOT_PORT_${i + 1}`, String(slotPort(scope.job.slot, i + 1))])),
     REVIEWBOT_WORKSPACE: workspace,
+    ...extraVars,
   };
   const base: NodeJS.ProcessEnv = {
     PATH: process.env.PATH,
-    HOME: ctx.env.runnerHome,
+    HOME: scope.env.runnerHome,
     LANG: "C.UTF-8",
     CI: "true",
     PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH,
-    npm_config_cache: paths(ctx.env).npmCache,
+    npm_config_cache: paths(scope.env).npmCache,
     ...vars,
   };
-  for (const [name, value] of Object.entries({ ...ctx.repo.env, ...step.env })) base[name] = expandVars(value, vars);
+  for (const layer of [scope.repo.env, ...layers]) for (const [name, value] of Object.entries(layer)) base[name] = expandVars(value, vars);
   for (const key of Object.keys(base)) if (base[key] === undefined) delete base[key];
   return base;
 }

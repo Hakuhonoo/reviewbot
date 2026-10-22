@@ -9,6 +9,7 @@ import type { Env } from "../env.js";
 import { errorMessage, log } from "../util.js";
 import type { LoginLimiter, PasswordStore, Sessions } from "./auth.js";
 import { handleMcp } from "./mcp.js";
+import { readSocketTables, socketOwner } from "./peer.js";
 import type { TokenStore } from "./tokens.js";
 
 const PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../public");
@@ -24,7 +25,16 @@ const STATIC: Record<string, string> = {
 };
 const TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".woff2": "font/woff2" };
 
-export type WebDeps = { env: Env; admin: Admin; passwords: PasswordStore; sessions: Sessions; limiter: LoginLimiter; tokens: TokenStore };
+export type WebDeps = {
+  env: Env;
+  admin: Admin;
+  passwords: PasswordStore;
+  sessions: Sessions;
+  limiter: LoginLimiter;
+  tokens: TokenStore;
+  /** The kernel's TCP tables (tests pass their own); see `forwarderConnection`. */
+  socketTables?: () => string[];
+};
 
 class HttpError extends Error {
   constructor(
@@ -102,8 +112,26 @@ function sessionCookie(req: IncomingMessage, value: string, maxAge: number): str
 
 const isLoopback = (addr: string | undefined) => !!addr && (addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1");
 
+/**
+ * Whether a webhook delivery comes from one of the bot's forwarders. Pull request code runs in the
+ * same network namespace and can reach loopback, and it can read the forwarders' command lines (and
+ * so their secrets) from /proc. What it cannot do is own a socket as the bot's user: in the
+ * container (`dropPrivileges`) the client socket must belong to the bot's uid. Without dropped
+ * privileges (local dev) nothing runs as another user, and loopback is enough.
+ */
+function forwarderConnection(env: Env, req: IncomingMessage, tables: () => string[]): boolean {
+  const { remoteAddress, remotePort, localAddress, localPort } = req.socket;
+  if (!isLoopback(remoteAddress)) return false;
+  if (!env.dropPrivileges) return true;
+  if (!remoteAddress || !remotePort || !localAddress || !localPort) return false;
+  const owner = socketOwner(tables(), { client: { address: remoteAddress, port: remotePort }, server: { address: localAddress, port: localPort } });
+  // dropPrivileges means the bot runs as root.
+  return owner !== null && owner === (process.getuid?.() ?? 0);
+}
+
 export function startWebServer(deps: WebDeps): Server {
   const { env, admin, passwords, sessions, limiter, tokens } = deps;
+  const socketTables = deps.socketTables ?? readSocketTables;
 
   const server = createServer((req, res) => {
     securityHeaders(res);
@@ -124,7 +152,7 @@ export function startWebServer(deps: WebDeps): Server {
 
     if (pathname === "/healthz") {
       const status = admin.status();
-      return send(res, 200, { ok: true, version: env.version, busy: !!status.running, paused: status.paused, waiting: status.waiting.length });
+      return send(res, 200, { ok: true, version: env.version, busy: status.running.length > 0, running: status.running.length, paused: status.paused, waiting: status.waiting.length });
     }
 
     if (pathname === "/webhook" && method === "POST") return webhook(req, res);
@@ -151,10 +179,11 @@ export function startWebServer(deps: WebDeps): Server {
   }
 
   async function webhook(req: IncomingMessage, res: ServerResponse) {
-    // Only the forwarders inside this container deliver here.
-    if (!isLoopback(req.socket.remoteAddress)) return send(res, 403, { error: "Forbidden" });
+    // Only the bot's own forwarders deliver here, checked before the body is read.
+    if (!forwarderConnection(env, req, socketTables)) return send(res, 403, { error: "Forbidden" });
     const body = await readBody(req, 26 * 1024 * 1024);
-    if (!verifySignature(env.webhookSecret, body, req.headers["x-hub-signature-256"] as string | undefined)) return send(res, 401, { error: "Bad signature" });
+    const signature = req.headers["x-hub-signature-256"] as string | undefined;
+    if (!admin.bot.webhookSecrets().some((secret) => verifySignature(secret, body, signature))) return send(res, 401, { error: "Bad signature" });
     send(res, 202, { ok: true });
     try {
       const pr = pullRequestFromEvent(req.headers["x-github-event"] as string | undefined, JSON.parse(body.toString("utf8")));
@@ -251,6 +280,11 @@ export function startWebServer(deps: WebDeps): Server {
       admin.removeRepo(decodeURIComponent(m[1]));
       return send(res, 200, { ok: true });
     }
+    m = route.match(/^\/repos\/([^/]+\/[^/]+)\/databases\/detect$/);
+    if (m && method === "POST") return send(res, 200, await admin.detectDatabases(decodeURIComponent(m[1])));
+    if (route === "/databases" && method === "GET") return send(res, 200, admin.listDatabaseServers());
+    m = route.match(/^\/databases\/([a-z]+)\/stop$/);
+    if (m && method === "POST") return send(res, 200, admin.stopDatabaseServer(m[1]));
     if (route === "/updater" && method === "GET") return send(res, 200, admin.getUpdater());
     if (route === "/updater/actions" && method === "POST") return send(res, 200, admin.updaterAction(String((await readJsonBody(req)).action ?? "")));
     if (route === "/ai" && method === "GET") return send(res, 200, admin.listAiProviders());
@@ -279,7 +313,15 @@ export function startWebServer(deps: WebDeps): Server {
   function events(req: IncomingMessage, res: ServerResponse) {
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" });
     const sendEvent = (event: string, data: unknown) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-    sendEvent("status", admin.status());
+    const status = admin.status();
+    sendEvent("status", status);
+    // The running checks as they are now: the page shows each at once, not only after its next change.
+    for (const job of status.running) {
+      const run = job.runId ? admin.runs.get(job.runId) : undefined;
+      if (run) sendEvent("run", run);
+    }
+    // After a restart (an update) the open page learns at once what the updater did meanwhile.
+    sendEvent("updater", admin.getUpdater());
     let pending: NodeJS.Timeout | null = null;
     const onQueue = () => {
       if (pending) return;
@@ -299,6 +341,8 @@ export function startWebServer(deps: WebDeps): Server {
     const onKeys = () => sendEvent("ai", admin.listAiProviders());
     const onTokens = () => sendEvent("tokens", tokens.list());
     const onUpdater = (state: unknown) => sendEvent("updater", state);
+    // A server started, stopped, or a run made or dropped a database: Settings → Databases is live.
+    const onDatabases = () => sendEvent("databases", admin.listDatabaseServers());
     admin.bot.on("queue", onQueue);
     admin.runs.on("run", onRun);
     admin.runs.on("log", onLog);
@@ -306,6 +350,7 @@ export function startWebServer(deps: WebDeps): Server {
     admin.keys.on("change", onKeys);
     tokens.on("change", onTokens);
     admin.updater.on("change", onUpdater);
+    admin.databases?.on("change", onDatabases);
     const heartbeat = setInterval(() => {
       res.write(": ping\n\n");
       // The session may end (logout, password change) while the stream is open.
@@ -320,6 +365,7 @@ export function startWebServer(deps: WebDeps): Server {
       admin.config.off("change", onConfig);
       admin.keys.off("change", onKeys);
       tokens.off("change", onTokens);
+      admin.databases?.off("change", onDatabases);
       admin.updater.off("change", onUpdater);
     });
   }

@@ -13,6 +13,30 @@ export function writeFileAtomic(file: string, content: string, mode = 0o600): vo
   renameSync(tmp, file);
 }
 
+/** Terminal escape sequences: colors and cursor moves (CSI), titles and links (OSC), and the short ones. */
+const ANSI = /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b[@-Z\\-_]/g;
+/** An escape sequence cut off at the end of a chunk of output. */
+const ANSI_START = /\u001b(?:\[[0-?]*[ -/]*|\][^\u0007\u001b]*\u001b?)?$/;
+
+/** Text without terminal escape sequences (test runners color their output even into a file). */
+export function stripAnsi(text: string): string {
+  return text.replace(ANSI, "");
+}
+
+/**
+ * Output that arrives in chunks without escape sequences: the start of one cut off at a chunk's end
+ * is held back until the next chunk (at most 256 characters of it, which no real sequence needs).
+ */
+export function ansiStripper(): (chunk: string) => string {
+  let held = "";
+  return (chunk) => {
+    const text = held + chunk;
+    const cut = ANSI_START.exec(text);
+    held = cut && text.length - cut.index <= 256 ? text.slice(cut.index) : "";
+    return stripAnsi(held ? text.slice(0, text.length - held.length) : text);
+  };
+}
+
 export function readJson<T>(file: string): T | null {
   try {
     return JSON.parse(readFileSync(file, "utf8")) as T;
@@ -20,6 +44,22 @@ export function readJson<T>(file: string): T | null {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   }
+}
+
+/**
+ * Runs `fn` after every earlier call with the same key has settled (in call order); calls with other
+ * keys run alongside. A failure is passed to its caller only and does not stop the next call.
+ */
+const locks = new Map<string, Promise<unknown>>();
+export function serialized<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const previous = locks.get(key) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(fn);
+  const tail = next.catch(() => undefined);
+  locks.set(key, tail);
+  void tail.then(() => {
+    if (locks.get(key) === tail) locks.delete(key);
+  });
+  return next;
 }
 
 export const shortSha = (sha: string) => sha.slice(0, 7);

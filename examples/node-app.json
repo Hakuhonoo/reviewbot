@@ -4,6 +4,7 @@
     "paused": false,
     "mergeEnabled": true,
     "onFailure": "finish",
+    "maxParallelRuns": 5,
     "fallbackPollMinutes": 15,
     "historyLimit": 500,
     "publicUrl": "http://localhost:8480"
@@ -18,10 +19,14 @@
       "doNotMergeLabel": "do-not-merge",
       "postReport": true,
       "env": {
-        "DATABASE_URL": "postgresql://reviewbot:reviewbot@testdb:5432/shop",
+        "PORT": "${REVIEWBOT_PORT}",
+        "BASE_URL": "http://localhost:${REVIEWBOT_PORT}",
         "SESSION_SECRET": "test-only-session-secret-at-least-32-characters",
         "NODE_ENV": "test"
       },
+      "databases": [
+        { "id": "main", "kind": "postgresql", "env": ["DATABASE_URL"] }
+      ],
       "stages": [
         {
           "id": "checks",
@@ -32,12 +37,6 @@
           "workspace": "shared",
           "steps": [
             { "name": "Install dependencies", "run": "npm ci --no-audit --no-fund", "timeoutMinutes": 15, "env": {} },
-            {
-              "name": "Reset the test database",
-              "run": "psql postgresql://reviewbot:reviewbot@testdb:5432/postgres -v ON_ERROR_STOP=1 -c 'DROP DATABASE IF EXISTS shop WITH (FORCE)' -c 'CREATE DATABASE shop'",
-              "timeoutMinutes": 2,
-              "env": {}
-            },
             { "name": "Migrations", "run": "npm run db:migrate", "timeoutMinutes": 5, "env": {} },
             { "name": "Seed", "run": "npm run db:seed", "timeoutMinutes": 5, "env": {} },
             { "name": "Audit production dependencies", "run": "npm audit --omit=dev --audit-level=high", "timeoutMinutes": 3, "env": {} },

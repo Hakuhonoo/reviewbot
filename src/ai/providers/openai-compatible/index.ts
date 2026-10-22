@@ -11,6 +11,8 @@ export const provider: AiProviderModule = {
   needsKey: false,
   keyHint: "Optional: local servers (Ollama, LM Studio, vLLM) usually need none; OpenRouter and others do.",
   maxOutputTokens: true,
+  // Sent as reasoning_effort, which OpenRouter, Ollama and vLLM take for their reasoning models.
+  reasoning: ["low", "medium", "high"],
   // Local servers differ in JSON mode support, so they get the prompt's instruction only.
-  complete: (r, fetchImpl) => openAiChat(r, fetchImpl, { preset: "", jsonMode: false, tokenField: "max_tokens", temperature: true }),
+  complete: (r, fetchImpl) => openAiChat(r, fetchImpl, { preset: "", jsonMode: false, tokenField: "max_tokens", temperature: true, reasoningEffort: true }),
 };

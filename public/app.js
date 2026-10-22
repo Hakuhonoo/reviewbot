@@ -9,6 +9,8 @@ const state = {
   session: null,
   runs: {},
   liveRunId: null,
+  /** The running pull request shown on the overview (its jobKey), when several run. */
+  selectedJob: null,
   selectedStream: null,
   logView: null,
   events: null,
@@ -138,6 +140,13 @@ function duration(start, end) {
 
 const LABELS = { success: "passed", failure: "failed", not_reviewed: "not reviewed" };
 const label = (status) => LABELS[status] || status;
+/** The database types ReviewBot can make (Settings → Databases). */
+const DB_KINDS = [["postgresql", "PostgreSQL"]];
+const dbKindLabel = (kind) => (DB_KINDS.find(([k]) => k === kind) || [kind, kind])[1];
+/** How a stage uses a database: command stages get every database of the run unless they say otherwise. */
+const dbMode = (stage, id) => (stage.kind === "command" ? (stage.databases || {})[id] || "run" : "none");
+/** A database's id from its name (rb_<owner>_<repo>_pr<N>[_<stage>]_<id>), for short labels. */
+const dbSlug = (text) => text.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
 const badge = (text, cls) => h("span", { class: `badge ${cls || text}` }, label(text));
 const chip = (text, cls) => h("span", { class: `chip ${cls || ""}` }, text);
 const dot = (cls) => h("span", { class: `dot ${cls || ""}`, "aria-hidden": "true" });
@@ -178,6 +187,47 @@ function segmented(title, value, onchange, options) {
       h("label", { title: hint },
         h("input", { type: "radio", name, value: v, checked: v === value, onchange }),
         h("span", {}, text)))));
+}
+
+/**
+ * The databases Detect found: each with where it was found; the ones ReviewBot can make are checked.
+ * Resolves with the chosen ones ([] on Cancel); nothing is saved here.
+ */
+function chooseDetected(data, current) {
+  return new Promise((resolve) => {
+    const dialog = h("dialog", { class: "confirm detect-dialog", "aria-label": "Databases found" });
+    const done = (answer) => {
+      dialog.close();
+      dialog.remove();
+      resolve(answer);
+    };
+    const usable = (d) => !!d.kind && d.env.length > 0 && !d.env.every((v) => current.some((x) => x.env.includes(v)));
+    const boxes = data.found.map((d) => h("input", { type: "checkbox", checked: usable(d), disabled: !usable(d) }));
+    const apply = h("button", { type: "button", class: "primary" });
+    const count = () => {
+      const n = boxes.filter((b) => b.checked).length;
+      apply.textContent = n ? `Apply ${n} database${n > 1 ? "s" : ""}` : "Apply";
+      apply.disabled = !n;
+    };
+    boxes.forEach((b) => b.addEventListener("change", count));
+    apply.addEventListener("click", () => done(data.found.filter((_, i) => boxes[i].checked)));
+    dialog.append(h("div", { class: "confirm-box stack" },
+      h("h2", {}, `Databases found in ${data.repo}`),
+      h("p", { class: "muted small" }, `Read from ${data.branch}. Check what to use; nothing changes until you save the repository.`),
+      data.found.length
+        ? data.found.map((d, i) => h("label", { class: `check found${usable(d) ? "" : " off"}` }, boxes[i],
+            h("span", {}, h("strong", {}, d.id), ` · ${d.label}`, d.env.length ? [" → ", d.env.map((v, j) => [j ? ", " : "", h("span", { class: "mono" }, v)])] : "",
+              h("br"), h("span", { class: "muted small" }, d.kind ? d.source : `${d.source} · ${d.label} is not in Settings → Databases yet`))))
+        : h("div", { class: "empty" }, "Nothing found: no Prisma schema, env example or compose service names a database. Add one with + Database."),
+      h("div", { class: "row confirm-actions" },
+        h("button", { type: "button", class: "ghost", onclick: () => done([]) }, data.found.length ? "Cancel" : "Close"),
+        data.found.length ? apply : null)));
+    count();
+    dialog.addEventListener("cancel", (e) => { e.preventDefault(); done([]); });
+    dialog.addEventListener("click", (e) => { if (e.target === dialog) done([]); });
+    document.body.append(dialog);
+    dialog.showModal();
+  });
 }
 
 /**
@@ -243,11 +293,22 @@ async function boot() {
   window.addEventListener("hashchange", route);
   state.session = await request("/api/session").then((r) => r.json());
   document.getElementById("version").textContent = `build ${state.session.version}`;
-  if (!state.session.authenticated) return showLogin();
+  // Said once after the reload that follows an update.
+  let updated = null;
+  try {
+    const note = JSON.parse(sessionStorage.getItem(UPDATED_KEY) || "null");
+    sessionStorage.removeItem(UPDATED_KEY);
+    if (note && typeof note.text === "string") updated = note;
+  } catch {
+    // Storage blocked, or a note of an older version: nothing to say.
+  }
+  if (!state.session.authenticated) return showLogin(updated && `${updated.text}. Sign in to continue.`);
+  if (updated) toast(`${updated.text}.`, !!updated.error);
   start();
 }
 
-function showLogin() {
+/** `note`: why the sign-in is asked for again (after an update). */
+function showLogin(note) {
   stopEvents();
   document.getElementById("side").hidden = true;
   document.getElementById("banner").hidden = true;
@@ -261,6 +322,7 @@ function showLogin() {
         h("div", { class: "logo" },
           h("img", { src: "/favicon.svg", alt: "", width: "44", height: "44" }),
           h("h1", {}, "Sign in to ReviewBot")),
+        note ? h("div", { class: "callout", role: "status" }, icon("check"), h("div", {}, note)) : null,
         h("form", {
           onsubmit: async (e) => {
             e.preventDefault();
@@ -339,12 +401,29 @@ function renderSideRepos() {
   }));
 }
 
-function startEvents() {
+function startEvents(reconnect = false) {
   stopEvents();
   const es = new EventSource("/api/events");
   state.events = es;
-  es.onopen = () => setConn(true);
-  es.onerror = () => setConn(false);
+  let opened = reconnect;
+  es.onopen = () => {
+    setConn(true);
+    // A reconnect may reach a ReviewBot that was updated meanwhile.
+    if (opened) checkVersionAfterReconnect();
+    opened = true;
+  };
+  es.onerror = () => {
+    setConn(false);
+    connectionLost();
+    // The browser reconnects by itself after a dropped connection, but gives up for good after an
+    // error answer (a proxy's 502 while ReviewBot restarts): then this page starts over.
+    if (es.readyState === EventSource.CLOSED) {
+      setTimeout(() => {
+        if (state.events === es) startEvents(true);
+      }, 3000);
+      checkVersionAfterReconnect();
+    }
+  };
   es.addEventListener("status", (e) => {
     state.status = JSON.parse(e.data);
     renderSideFoot();
@@ -365,8 +444,8 @@ function startEvents() {
       }
       if (live.history) refreshHistory();
     }
-    const job = state.status && state.status.running;
-    if (job && run.status === "running" && run.repo === job.repo && run.number === job.number) job.runId = run.id;
+    const job = state.status && state.status.running.find((j) => run.repo === j.repo && run.number === j.number);
+    if (job && run.status === "running") job.runId = run.id;
     const page = currentPage();
     if (page === "dashboard") renderRunning();
     if (page === "run" && location.hash.endsWith(run.id)) renderRunStages(run);
@@ -387,7 +466,12 @@ function startEvents() {
     if (live.ai) live.ai(data);
   });
   es.addEventListener("updater", (e) => {
-    if (live.updater) live.updater(JSON.parse(e.data));
+    const updater = JSON.parse(e.data);
+    watchUpdate(updater);
+    if (live.updater) live.updater(updater);
+  });
+  es.addEventListener("databases", (e) => {
+    if (live.databases) live.databases(JSON.parse(e.data));
   });
   es.addEventListener("tokens", (e) => {
     if (live.tokens) live.tokens(JSON.parse(e.data));
@@ -397,6 +481,190 @@ function startEvents() {
     const view = state.logView;
     if (view && view.runId === entry.runId && view.stream === entry.stream) appendLog(view, entry.text);
   });
+}
+
+// ---------- restart after an update ----------
+
+/**
+ * An update restarts ReviewBot. From the moment it is coming (the updater announces the switch a few
+ * seconds before it stops ReviewBot, or Update now was confirmed on this page) until the new version
+ * answers, the whole page is dimmed under a card with a moving progress bar, and nothing behind it can
+ * be used. The page also covers itself when ReviewBot stops answering for another reason (an update
+ * it did not see coming). Once ReviewBot answers again the page reloads, as F5 does, so the new
+ * version's UI runs, and a toast then says how it went. It asks /healthz, which needs no session.
+ */
+const restart = { requested: false, active: false, down: false, misses: 0, target: "", since: 0, timer: 0, reloading: false };
+const UPDATED_KEY = "reviewbot-updated";
+const SLOW_RESTART_MS = 5 * 60_000;
+
+/**
+ * How long the restart has taken, for the overlay's text: it ticks every second by itself (the
+ * polling only every few). Hidden from screen readers, which would otherwise hear it every second.
+ */
+const restartClock = () => h("span", { class: "restart-clock", "aria-hidden": "true" }, duration(restart.since));
+let overlayKey = "";
+let overlayTimer = 0;
+
+/** `text` may hold a restartClock(). The card is redrawn only when what it says changes. */
+function showOverlay(title, text, actions = []) {
+  let el = document.getElementById("update-overlay");
+  if (!el) {
+    el = h("div", { id: "update-overlay", class: "update-overlay" },
+      h("div", { class: "update-card", role: "alertdialog", "aria-modal": "true", "aria-labelledby": "update-title", "aria-describedby": "update-text" }));
+    document.body.append(el);
+  }
+  const content = h("span", { id: "update-text", role: "status", "aria-live": "polite" }, text);
+  const key = JSON.stringify([title, content.textContent.replace(/\d+(h|m|s)/g, ""), actions.map((a) => a.textContent)]);
+  if (el.hidden || key !== overlayKey) {
+    overlayKey = key;
+    el.firstChild.replaceChildren(
+      h("strong", { id: "update-title" }, title),
+      content,
+      h("div", { class: "update-progress", "aria-hidden": "true" }, h("span")),
+      ...(actions.length ? [h("div", { class: "update-actions" }, actions)] : []));
+  }
+  el.hidden = false;
+  document.querySelector(".shell").inert = true;
+  if (!overlayTimer) {
+    overlayTimer = setInterval(() => {
+      for (const clock of document.querySelectorAll(".restart-clock")) clock.textContent = duration(restart.since);
+    }, 1000);
+  }
+}
+
+function hideOverlay() {
+  const el = document.getElementById("update-overlay");
+  if (el) el.hidden = true;
+  overlayKey = "";
+  clearInterval(overlayTimer);
+  overlayTimer = 0;
+  document.querySelector(".shell").inert = false;
+}
+
+function startPolling() {
+  if (restart.timer) return;
+  restart.since = restart.since || Date.now();
+  restart.timer = setInterval(pollRestart, 2000);
+}
+
+function stopRestart() {
+  clearInterval(restart.timer);
+  Object.assign(restart, { requested: false, active: false, down: false, misses: 0, target: "", since: 0, timer: 0 });
+  hideOverlay();
+}
+
+/** Reloads the page like F5; the toast after it says `note`. */
+function reloadPage(note) {
+  if (restart.reloading) return;
+  restart.reloading = true;
+  clearInterval(restart.timer);
+  showOverlay(note.error ? "ReviewBot is running again" : note.text, "Reloading the page…");
+  try {
+    sessionStorage.setItem(UPDATED_KEY, JSON.stringify(note));
+  } catch {
+    // Storage blocked: the page reloads without the toast.
+  }
+  setTimeout(() => location.reload(), 600);
+}
+
+const updatedTo = (version) => ({ text: `ReviewBot updated to ${version}` });
+const UPDATE_FAILED = { text: "The update failed and the previous version runs again: see Updates", error: true };
+
+/** Takes every state the updater reports: the coming switch covers the page and starts watching. */
+function watchUpdate(u) {
+  const s = u && u.status;
+  if (restart.reloading || !u) return;
+  // Only a switch the updater still reports on: a status left at "updating" by an updater that went
+  // silent would otherwise cover every page, Updates (which explains it) included.
+  if (s && s.state === "updating" && u.connection === "online") {
+    restart.active = true;
+    restart.target = imageText(s.latest);
+    startPolling();
+    if (!restart.down) showOverlay(`Updating ReviewBot to ${restart.target}`, `${s.step ? `${capital(s.step)}. ` : ""}This page reloads by itself once the new version answers.`);
+    return;
+  }
+  if (restart.active) {
+    // The switch ended while ReviewBot kept answering: a restart faster than the poll (another
+    // version answers), or a failure before ReviewBot was stopped (the same one).
+    if (!restart.down) {
+      serverVersion().then((version) => {
+        if (!version || restart.down || restart.reloading) return;
+        if (version !== state.session.version) return reloadPage(updatedTo(version));
+        stopRestart();
+        toast(`${UPDATE_FAILED.text}.`, true);
+      });
+    }
+    return;
+  }
+  if (!restart.requested) return;
+  // Update now was confirmed here: the page is covered from the request on, while the updater reports.
+  // Until the switch itself the page can always be used again; the switch covers it anyway.
+  const keepWorking = [h("button", { type: "button", class: "small ghost", onclick: () => { restart.requested = false; hideOverlay(); } }, "Keep working meanwhile")];
+  if (u.connection !== "online") {
+    stopRestart();
+    toast("The updater is not reporting, so the update cannot start now: see Updates.", true);
+  } else if (u.pending || (s && s.state === "checking")) {
+    showOverlay("Updating ReviewBot", s && s.state === "checking" && !u.pending ? `${capital(s.step || "checking the registry")}…` : "The updater picks up the request within seconds…", keepWorking);
+  } else if (s && s.state === "waiting-idle") {
+    showOverlay(`Updating ReviewBot to ${imageText(s.latest)}`, updaterLine(u), keepWorking);
+  } else {
+    stopRestart();
+    if (s && s.state === "error") toast("The update did not start: see Updates.", true);
+    else toast("ReviewBot is already up to date.");
+  }
+}
+
+/** The version ReviewBot answers with now, or "" while it does not answer. */
+async function serverVersion() {
+  try {
+    const res = await fetch("/healthz", { cache: "no-store" });
+    const body = await res.json();
+    if (res.ok && body.ok) return String(body.version || "?");
+  } catch {
+    // Not answering: it is restarting.
+  }
+  return "";
+}
+
+/** The live events dropped: ReviewBot may be restarting, which the polling finds out. */
+function connectionLost() {
+  if (state.session && state.session.authenticated) startPolling();
+}
+
+/**
+ * After the live events reconnect: another version answers (an update this page never saw start),
+ * so the page reloads to run that version's UI.
+ */
+async function checkVersionAfterReconnect() {
+  if (restart.reloading || !state.session) return;
+  const version = await serverVersion();
+  if (version && version !== state.session.version) reloadPage(updatedTo(version));
+}
+
+async function pollRestart() {
+  if (restart.reloading) return;
+  const version = await serverVersion();
+  if (!version) {
+    // One missed answer is not a restart yet.
+    if (++restart.misses < 2 && !restart.active) return;
+    restart.down = true;
+    const slow = Date.now() - restart.since > SLOW_RESTART_MS;
+    showOverlay(restart.active ? `Updating ReviewBot to ${restart.target}` : "ReviewBot is not answering", slow
+      ? ["This takes longer than usual (", restartClock(), "). The page keeps waiting; if it lasts, see docker logs reviewbot-updater on the server."]
+      : [`${restart.active ? "ReviewBot is restarting" : "It is probably restarting for an update"} (`, restartClock(), "). This page reloads by itself once it answers."],
+    slow ? [h("button", { type: "button", class: "small ghost", onclick: stopRestart }, "Stop waiting")] : []);
+    return;
+  }
+  restart.misses = 0;
+  if (version !== state.session.version) return reloadPage(updatedTo(version));
+  // Still the old process, before the updater stopped it.
+  if (restart.active && !restart.down) return;
+  // The previous version is back: the update was rolled back.
+  if (restart.active) return reloadPage(UPDATE_FAILED);
+  // It answers again (or never stopped): a dropped connection, not an update.
+  const wasDown = restart.down;
+  stopRestart();
+  if (wasDown) toast("ReviewBot answers again.");
 }
 
 // Bursts of events (a stage finishing posts several) cause one reload, not many.
@@ -478,7 +746,7 @@ function pageHead(title, sub, ...actions) {
 
 function renderDashboard(main) {
   main.append(
-    pageHead("Overview", "One pull request at a time. It merges only when every stage passed.", h("div", { class: "actions" }, h("div", { class: "actions", id: "controls" }), runForm())),
+    pageHead("Overview", h("span", { id: "overview-sub" }, overviewSub()), h("div", { class: "actions" }, h("div", { class: "actions", id: "controls" }), runForm())),
     h("section", { class: "tiles", id: "summary", "aria-label": "Summary" }),
     h("div", { class: "cols" },
       h("div", { class: "col-main" },
@@ -526,7 +794,19 @@ async function loadRecent() {
   );
 }
 
+/** How many pull requests run at once (the setting), and the merge rule. */
+function overviewSub() {
+  const max = state.status ? state.status.maxParallelRuns : state.config ? state.config.settings.maxParallelRuns : 0;
+  const parallel = max === 1 ? "One pull request at a time." : max ? `Up to ${max} pull requests at a time.` : "";
+  return `${parallel} Each merges only when every stage passed.`.trim();
+}
+
+const jobKey = (j) => `${j.repo.toLowerCase()}#${j.number}`;
+const jobName = (j) => `${j.repo.split("/").pop()}#${j.number}`;
+
 function renderDashboardParts() {
+  const sub = document.getElementById("overview-sub");
+  if (sub) sub.textContent = overviewSub();
   renderRunning();
   renderControls();
   renderSummary();
@@ -538,14 +818,18 @@ function renderSummary() {
   const status = state.status;
   const el = document.getElementById("summary");
   if (!status || !el) return;
-  const job = status.running;
+  const jobs = status.running;
+  const job = jobs[0];
   const run = job && job.runId ? state.runs[job.runId] : null;
   const up = status.forwarders.filter((f) => f.up).length;
+  const names = jobs.slice(0, 3).map(jobName).join(", ") + (jobs.length > 3 ? ` +${jobs.length - 3}` : "");
   const settings = state.config ? state.config.settings : null;
   const tile = (kicker, value, note) => h("div", { class: "tile" }, h("div", { class: "kicker" }, kicker), h("div", { class: "value" }, value), h("div", { class: "note" }, note));
   el.replaceChildren(
-    tile("Now", job ? "1 running" : status.paused ? "Paused" : "Idle",
-      job ? `${job.repo.split("/").pop()}#${job.number}${run ? ` · ${duration(run.startedAt)}` : ""}` : status.paused ? "nothing new starts" : "waiting for pull requests"),
+    tile("Now", jobs.length ? `${jobs.length} / ${status.maxParallelRuns} running` : status.paused ? "Paused" : "Idle",
+      jobs.length === 1 ? `${jobName(job)}${run ? ` · ${duration(run.startedAt)}` : ""}${status.paused ? " · paused" : ""}`
+        : jobs.length ? `${names}${status.paused ? " · paused" : ""}`
+        : status.paused ? "nothing new starts" : "waiting for pull requests"),
     tile("Queue", `${status.waiting.length} waiting`, status.waiting.length ? `next: ${status.waiting[0].repo.split("/").pop()}#${status.waiting[0].number}` : "empty"),
     dayTile(tile),
     tile("Webhooks", status.forwarders.length ? `${up} / ${status.forwarders.length} live` : "—",
@@ -566,7 +850,10 @@ function renderRunning() {
   const status = state.status;
   if (!status || !document.getElementById("running")) return;
   const running = document.getElementById("running");
-  const job = status.running;
+  const jobs = status.running;
+  // The pull request shown: the one picked, else the one that started first.
+  const job = jobs.find((j) => jobKey(j) === state.selectedJob) || jobs[0];
+  state.selectedJob = job ? jobKey(job) : null;
   if (!job) {
     running.replaceChildren(
       h("h2", {}, "Now running"),
@@ -577,7 +864,9 @@ function renderRunning() {
     return;
   }
   const run = job.runId ? state.runs[job.runId] : null;
-  running.replaceChildren(
+  // replaceChildren, unlike h(), would show a null as the text "null".
+  running.replaceChildren(...[
+    jobs.length > 1 ? runningPicker(jobs, job) : h("h2", {}, "Now running"),
     h("div", { class: "row between" },
       h("div", { class: "row" }, badge("running"), h("span", { class: "muted small" }, `${job.reason}${run ? ` · started ${ago(run.startedAt)}` : ""}`)),
       h("div", { class: "row" },
@@ -589,14 +878,33 @@ function renderRunning() {
       external(commitUrl(job.repo, job.sha), short(job.sha), "mono"),
       run && run.baseSha ? ` · base ${short(run.baseSha)}` : ""),
     run ? timeline(run, (stream) => selectLiveStream(run, stream), state.selectedStream) : h("div", { class: "empty" }, "Preparing…"),
-    run ? gate(run) : null
-  );
+    run ? gate(run) : null,
+  ].filter(Boolean));
   if (run) renderLiveTabs(run);
   if (run && state.liveRunId !== run.id) {
     state.liveRunId = run.id;
     const active = run.stages.find((s) => s.state === "running");
     selectLiveStream(run, active ? active.id : "job");
   }
+}
+
+/** The running pull requests as tabs; the picked one is shown below with its live log. */
+function runningPicker(jobs, selected) {
+  const pick = (j) => {
+    state.selectedJob = jobKey(j);
+    renderRunning();
+  };
+  return h("div", { class: "now-picker" },
+    h("div", { class: "panel-head" }, h("h2", {}, "Now running ", h("span", { class: "muted" }, `${jobs.length} / ${state.status.maxParallelRuns}`))),
+    h("div", { class: "tabs", role: "tablist", "aria-label": "Running pull requests" }, jobs.map((j) => {
+      const run = j.runId ? state.runs[j.runId] : null;
+      const active = run && run.stages.find((s) => s.state === "running");
+      const on = j === selected;
+      return h("button", { type: "button", role: "tab", "aria-selected": on ? "true" : "false", class: `tab now-tab${on ? " active" : ""}`, title: j.title || `${j.repo}#${j.number}`, onclick: () => pick(j) },
+        dot("running"),
+        h("span", {}, jobName(j)),
+        h("span", { class: "muted" }, run ? `${active ? `${active.name} · ` : ""}${duration(run.startedAt)}` : "preparing"));
+    })));
 }
 
 const num = (n) => Number(n || 0).toLocaleString("en-US");
@@ -614,6 +922,9 @@ function stageChips(repo, s) {
   const chips = [chip(s.mode, s.mode)];
   if (s.kind === "command") {
     const steps = s.steps ? s.steps.length : cfg && cfg.steps ? cfg.steps.length : 0;
+    const repoCfg = state.config && state.config.repos.find((x) => x.repo === repo);
+    const own = cfg && repoCfg ? (repoCfg.databases || []).filter((d) => dbMode(cfg, d.id) === "own").map((d) => d.id) : [];
+    if (own.length) chips.push(chip(`own ${own.join(", ")}`));
     if (cfg && cfg.workspace === "own") chips.push(chip("own checkout"));
     else if (steps) chips.push(chip(`${steps} step${steps === 1 ? "" : "s"}`));
   } else {
@@ -623,17 +934,189 @@ function stageChips(repo, s) {
   return chips;
 }
 
+/** A review's batches: how many are done, and which run now (records from before parallel batches have `batch`). */
+function batchText(r) {
+  if (r.batchesDone === undefined) return `batch ${r.batch || 1} / ${r.batches}`;
+  const now = r.reviewing && r.reviewing.length ? ` · reviewing ${r.reviewing.join(", ")}` : "";
+  // The first part of an incremental retry: only the batches that failed last time, the others later.
+  if (r.retry) return `${r.batchesDone} / ${r.retry.batches} that failed last time (of ${r.batches} batches)${now}`;
+  // The rest of it: the other batches, counted on their own.
+  if (r.earlier) return `${r.batchesDone - r.earlier} / ${r.batches - r.earlier} other batches done (${r.earlier} reviewed first)${now}`;
+  return `${r.batchesDone} / ${r.batches} batches done${now}`;
+}
+
 /** What a running stage is doing, in a few words. */
 function runningText(s) {
   if (s.review && s.review.batches) {
     const r = s.review;
-    return `batch ${r.batch || 1} / ${r.batches} · ${num(r.linesRead)} / ${num(r.lines)} lines read`;
+    return `${batchText(r)} · ${num(r.linesRead)} / ${num(r.retry ? r.retry.lines : r.lines)} lines read`;
   }
   if (s.steps && s.steps.length) {
     const i = s.steps.findIndex((x) => x.state === "running");
     if (i >= 0) return `${s.steps[i].name} · step ${i + 1} / ${s.steps.length} · ${duration(s.startedAt)}`;
   }
   return `running · ${duration(s.startedAt)}`;
+}
+
+/**
+ * A stage's bar text in as few words as possible, the count first (the full text is its tooltip):
+ * "3/47 batches", "3/19 batches (retry)", "7/8 Unit tests", or how long a finished stage took.
+ */
+function barText(s) {
+  const r = s.review;
+  if ((s.state === "running" || s.state === "pending") && r && r.batches) {
+    if (r.batchesDone === undefined) return `${r.batch || 1}/${r.batches} batches`;
+    if (r.retry) return `${r.batchesDone}/${r.retry.batches} batches (retry)`;
+    return r.earlier ? `${r.batchesDone - r.earlier}/${r.batches - r.earlier} batches` : `${r.batchesDone}/${r.batches} batches`;
+  }
+  if (s.state === "running") {
+    const i = s.steps ? s.steps.findIndex((x) => x.state === "running") : -1;
+    return i >= 0 ? `${i + 1}/${s.steps.length} ${s.steps[i].name}` : "running";
+  }
+  if (s.state === "pending") return s.description;
+  const took = duration(s.startedAt, s.finishedAt || Date.now());
+  return s.state === "success" || s.state === "failure" || s.state === "error" ? took : `${label(s.state)} · ${took}`;
+}
+
+/**
+ * Keeps every bar's text readable: one that does not fit its bar is drawn next to it in the lane,
+ * after it or, near the end of the lane, before it. Run after the timeline is laid out and on resize.
+ */
+function fitBarTexts(root) {
+  for (const lane of root.querySelectorAll(".lane")) {
+    for (const old of lane.querySelectorAll(".bar-out")) old.remove();
+    const bars = [...lane.querySelectorAll(".bar")].sort((a, b) => a.offsetLeft - b.offsetLeft);
+    for (const [i, bar] of bars.entries()) {
+      bar.classList.remove("tight");
+      const text = bar.querySelector(".bar-text");
+      if (!text || text.scrollWidth <= text.clientWidth) continue;
+      const out = h("span", { class: "bar-out", "aria-hidden": "true" }, text.textContent);
+      lane.append(out);
+      const gap = 6;
+      // The free room around the bar: up to its neighbours in the lane (an incremental retry draws two bars).
+      const right = i + 1 < bars.length ? bars[i + 1].offsetLeft : lane.clientWidth;
+      const left = i > 0 ? bars[i - 1].offsetLeft + bars[i - 1].offsetWidth : 0;
+      const after = bar.offsetLeft + bar.offsetWidth + gap;
+      if (after + out.offsetWidth + gap <= right) out.style.left = `${after}px`;
+      else if (bar.offsetLeft - gap - out.offsetWidth >= left + gap) out.style.left = `${bar.offsetLeft - gap - out.offsetWidth}px`;
+      else {
+        // No room on either side: it stays in the bar, cut.
+        out.remove();
+        continue;
+      }
+      bar.classList.add("tight");
+    }
+  }
+}
+
+/**
+ * A flow that wraps reads like text: where a line ends, a line runs from its last node to the right,
+ * down, back to the left and into the first node of the next line. The arrows at the ends of a line
+ * are hidden (kept in the layout, so nothing moves). Redrawn whenever the flow changes size.
+ */
+function snakeFlow(flow) {
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("class", "flow-wrap");
+  svg.setAttribute("aria-hidden", "true");
+  flow.append(svg);
+  const draw = () => {
+    if (!flow.isConnected) return observer.disconnect();
+    const items = [...flow.children].filter((el) => el !== svg);
+    const box = flow.getBoundingClientRect();
+    const rect = (el) => {
+      const r = el.getBoundingClientRect();
+      return { left: r.left - box.left, right: r.right - box.left, top: r.top - box.top, bottom: r.bottom - box.top };
+    };
+    // Lines: an item starts a new one when it begins below everything of the current line.
+    const lines = [];
+    for (const el of items) {
+      const r = rect(el);
+      const line = lines[lines.length - 1];
+      if (line && r.top < line.bottom - 1) {
+        line.items.push({ el, r });
+        line.bottom = Math.max(line.bottom, r.bottom);
+        line.top = Math.min(line.top, r.top);
+      } else lines.push({ items: [{ el, r }], top: r.top, bottom: r.bottom });
+    }
+    for (const el of items) if (el.classList.contains("arrow")) el.style.visibility = "";
+    svg.replaceChildren();
+    svg.setAttribute("width", String(box.width));
+    svg.setAttribute("height", String(box.height));
+    const nodes = (line) => line.items.filter((x) => !x.el.classList.contains("arrow"));
+    for (let i = 0; i + 1 < lines.length; i++) {
+      const from = nodes(lines[i]).pop();
+      const to = nodes(lines[i + 1])[0];
+      if (!from || !to) continue;
+      // The arrows at the break would point at nothing: the line below replaces them.
+      for (const x of [...lines[i].items.slice(-1), ...lines[i + 1].items.slice(0, 1)]) if (x.el.classList.contains("arrow")) x.el.style.visibility = "hidden";
+      const y1 = (from.r.top + from.r.bottom) / 2;
+      const y2 = (to.r.top + to.r.bottom) / 2;
+      const right = Math.min(box.width - 2, from.r.right + 14);
+      const gap = (lines[i].bottom + lines[i + 1].top) / 2;
+      const left = 4;
+      const r = 6;
+      const d = [
+        `M ${from.r.right + 2} ${y1}`,
+        `H ${right - r}`, `Q ${right} ${y1} ${right} ${y1 + r}`,
+        `V ${gap - r}`, `Q ${right} ${gap} ${right - r} ${gap}`,
+        `H ${left + r}`, `Q ${left} ${gap} ${left} ${gap + r}`,
+        `V ${y2 - r}`, `Q ${left} ${y2} ${left + r} ${y2}`,
+        `H ${to.r.left - 3}`,
+      ].join(" ");
+      const path = document.createElementNS(NS, "path");
+      path.setAttribute("d", d);
+      svg.append(path);
+      const head = document.createElementNS(NS, "path");
+      head.setAttribute("d", `M ${to.r.left - 9} ${y2 - 5} L ${to.r.left - 3} ${y2} L ${to.r.left - 9} ${y2 + 5}`);
+      svg.append(head);
+    }
+  };
+  const observer = new ResizeObserver(() => draw());
+  observer.observe(flow);
+  requestAnimationFrame(draw);
+  return flow;
+}
+
+/** The narrowest bar: wide enough for its icon, which then sits in its middle. */
+const BAR_MIN = "24px";
+
+/**
+ * A bar from `from` to `to` (percentages of the lane). A short one keeps BAR_MIN and, near the end
+ * of the lane, moves left, so it never sticks out of the lane. Its text is cut where the bar ends.
+ */
+function bar(state, from, to, icon, text, title) {
+  const style = { left: `min(${from}, calc(100% - ${BAR_MIN}))`, width: `max(calc(${to} - ${from}), ${BAR_MIN})` };
+  return h("span", { class: `bar ${state}`, style, title },
+    icon ? h("span", { class: "bar-icon", "aria-hidden": "true" }, icon) : null,
+    text ? h("span", { class: "bar-text" }, text) : null);
+}
+
+/** The run's databases on the time axis: made at the start, dropped at the end (their log is the job's). */
+function databasesLane(run, pct, t0, onSelect, selected) {
+  const d = run.databases;
+  const ids = d.names.map((n) => n.split(/_pr\d+_/).pop());
+  const bars = [];
+  const made = d.finishedAt || Date.now();
+  const from = pct(d.startedAt - t0);
+  const to = pct(made - t0);
+  if (d.state === "success") bars.push(bar("success", from, to, "✓", duration(d.startedAt, d.finishedAt), `Made in ${duration(d.startedAt, d.finishedAt)}`));
+  else if (d.state === "error") bars.push(bar("error", from, to, "✕", "not made"));
+  else bars.push(bar(d.state, from, to, null, d.description));
+  if (d.dropStartedAt) {
+    const end = d.dropFinishedAt || Date.now();
+    bars.push(d.dropFinishedAt
+      ? bar("success", pct(d.dropStartedAt - t0), pct(end - t0), "✓", "dropped", "Dropped")
+      : bar("running", pct(d.dropStartedAt - t0), pct(end - t0), null, "dropping"));
+  } else if (run.status === "running" && d.state === "success") {
+    bars.push(h("span", { class: "bar pending end", style: { right: "0", width: "64px" }, title: "Dropped after the last stage" }, h("span", { class: "bar-text" }, "drop")));
+  }
+  const pick = () => onSelect("job");
+  return [
+    h("button", { type: "button", class: `lane-label${selected === "job" ? " selected" : ""}`, onclick: pick, title: d.description },
+      h("strong", {}, "Databases"), h("span", { class: "chips" }, chip(ids.join(", ")))),
+    h("button", { type: "button", class: `lane${selected === "job" ? " selected" : ""}`, onclick: pick, title: d.names.join(", "), "aria-label": `Databases: ${d.description}. Show the job log.` }, bars),
+  ];
 }
 
 /** The stages of a run on one time axis: async stages overlap, a sync stage starts after the ones above it. */
@@ -643,29 +1126,48 @@ function timeline(run, onSelect, selected) {
   const total = Math.max(60000, end - t0);
   const pct = (ms) => `${Math.max(0, Math.min(100, (ms / total) * 100))}%`;
   const axis = [0, 1, 2, 3, 4].map((i) => h("span", {}, i === 0 ? "0s" : duration(t0, t0 + (total * i) / 4)));
+  const dbLane = run.databases ? databasesLane(run, pct, t0, onSelect, selected) : [];
   const lanes = run.stages.map((s, index) => {
-    let bar;
-    if (s.startedAt) {
+    let line;
+    // An incremental retry's first part (the batches that failed last time): a bar of its own, closed
+    // before the rest of the review opens the next one.
+    const first = s.firstPart
+      ? bar("success", pct(s.firstPart.startedAt - t0), pct(s.firstPart.finishedAt - t0), "✓", `${s.firstPart.batches} batches (retry)`,
+          `The ${s.firstPart.batches} batches that failed last time pass · ${duration(s.firstPart.startedAt, s.firstPart.finishedAt)}`)
+      : null;
+    if (first && !s.startedAt) {
+      // Between the parts: the rest starts with the other stages.
+      const from = pct(s.firstPart.finishedAt - t0);
+      line = [first, h("span", { class: `bar ${s.state}`, style: { left: from, right: "0" }, title: s.description }, h("span", { class: "bar-text" }, s.state === "pending" ? "other batches next" : label(s.state)))];
+    } else if (s.startedAt) {
       const stop = s.finishedAt || Date.now();
-      const text = s.state === "running" ? runningText(s) : `${s.state === "success" ? "✓ " : s.state === "failure" ? "✕ " : ""}${label(s.state)} · ${duration(s.startedAt, stop)}`;
-      bar = h("span", { class: `bar ${s.state}`, style: { left: pct(s.startedAt - t0), width: pct(stop - s.startedAt) } }, text);
+      const icon = s.state === "success" ? "✓" : s.state === "failure" || s.state === "error" ? "✕" : null;
+      // Pending after a start: a review between its failing batches and the others (incremental retry),
+      // drawn as the one stage it is, going on.
+      const between = s.state === "pending";
+      const full = s.state === "running" || (between && s.review) ? runningText(s) : between ? s.description : `${label(s.state)} · ${duration(s.startedAt, stop)}`;
+      line = [first, bar(between ? "running" : s.state, pct(s.startedAt - t0), pct(stop - t0), icon, barText(s), full)];
     } else {
       // A pending stage waits for the step right before its own (a sync stage, or an async group).
       const groups = flowGroups(run.stages.map((x) => ({ ...x, enabled: true })));
       const g = groups.findIndex((group) => group.some((x) => x.id === s.id));
       const before = g > 0 ? groups[g - 1].map((x) => x.name) : [];
       const text = s.state === "pending" ? (before.length ? `waits for ${before.join(" + ")}` : "waiting") : label(s.state);
-      bar = h("span", { class: `bar ${s.state}`, style: { left: "0%", right: "0" } }, text);
+      line = h("span", { class: `bar ${s.state}`, style: { left: "0%", right: "0" } }, h("span", { class: "bar-text" }, text));
     }
     const pick = () => onSelect(s.id);
     return [
       h("button", { type: "button", class: `lane-label${selected === s.id ? " selected" : ""}`, onclick: pick, title: s.description },
         h("strong", {}, s.name),
         h("span", { class: "chips" }, stageChips(run.repo, s))),
-      h("button", { type: "button", class: `lane${selected === s.id ? " selected" : ""}`, onclick: pick, title: s.description, "aria-label": `${s.name}: ${label(s.state)}. Show its log.` }, bar),
+      h("button", { type: "button", class: `lane${selected === s.id ? " selected" : ""}`, onclick: pick, title: s.description, "aria-label": `${s.name}: ${label(s.state)}. Show its log.` }, line),
     ];
   });
-  return h("div", { class: "timeline" }, h("span", {}), h("div", { class: "axis", "aria-hidden": "true" }, axis), lanes);
+  const el = h("div", { class: "timeline" }, h("span", {}), h("div", { class: "axis", "aria-hidden": "true" }, axis), dbLane, lanes);
+  // Once laid out, and whenever its width changes: texts that do not fit their bar go next to it.
+  const observer = new ResizeObserver(() => (el.isConnected ? fitBarTexts(el) : observer.disconnect()));
+  observer.observe(el);
+  return el;
 }
 
 /**
@@ -887,7 +1389,7 @@ function reviewDetail(run, r) {
   const rows = [
     h("div", { class: "kv-line" }, h("span", { class: "muted" }, "Coverage"), h("span", {}, `${num(r.linesRead)} / ${num(r.lines)} lines read`)),
     h("div", { class: "meter", role: "img", "aria-label": `${pct}% of the diff read` }, h("span", { class: pct === 100 ? "full" : "", style: { width: `${pct}%` } })),
-    h("div", { class: "kv-line" }, h("span", { class: "muted" }, "Batches"), h("span", {}, `${r.batch} / ${r.batches}${r.skippedFiles ? ` · ${r.skippedFiles} file${r.skippedFiles > 1 ? "s" : ""} not read line by line` : ""}`)),
+    h("div", { class: "kv-line" }, h("span", { class: "muted" }, "Batches"), h("span", {}, `${batchText(r)}${r.skippedFiles ? ` · ${r.skippedFiles} file${r.skippedFiles > 1 ? "s" : ""} not read line by line` : ""}`)),
   ];
   if (r.verdict) {
     rows.push(
@@ -895,6 +1397,13 @@ function reviewDetail(run, r) {
       h("div", { class: "kv-line" }, h("span", { class: "muted" }, "Findings"), h("span", {}, `${r.blocking || 0} blocking · ${r.comments || 0} comment${r.comments === 1 ? "" : "s"}`)));
   }
   return h("div", { class: "review-detail" }, rows);
+}
+
+/** How long a stage took; an incremental retry's review in its two parts: "12s + 1m 3s". */
+function stageTook(s) {
+  const part = s.firstPart ? duration(s.firstPart.startedAt, s.firstPart.finishedAt) : "";
+  const rest = s.startedAt ? duration(s.startedAt, s.finishedAt) : "";
+  return [part, rest].filter(Boolean).join(" + ");
 }
 
 function renderRunStages(run) {
@@ -905,7 +1414,7 @@ function renderRunStages(run) {
   el.replaceChildren(...run.stages.map((s) =>
     h("div", { class: `stage-card ${s.state}${selected === s.id ? " selected" : ""}` },
       h("button", { type: "button", class: "head", onclick: () => pick(s.id), "aria-label": `${s.name}: ${label(s.state)}. Show its log.` },
-        dot(s.state), h("strong", {}, s.name), chip(s.mode, s.mode), h("span", { class: "mono muted" }, s.startedAt ? duration(s.startedAt, s.finishedAt) : "")),
+        dot(s.state), h("strong", {}, s.name), chip(s.mode, s.mode), h("span", { class: "mono muted" }, stageTook(s))),
       h("div", { class: "desc" }, s.description || label(s.state)),
       s.steps && s.steps.length
         ? h("ol", { class: "steps" }, s.steps.map((st) => h("li", { class: st.state },
@@ -1089,8 +1598,11 @@ function newReviewStage(id) {
   };
 }
 
-/** Same rule as the server: two command stages in one async group share the database or the worktree. */
-function risks(stages) {
+/**
+ * Same rule as the server: two command stages in one async group share the worktree, or the database
+ * (the repository's databases when there are any; else the repository env).
+ */
+function risks(stages, databases = []) {
   const list = stages.filter((s) => s.enabled);
   const out = [];
   for (let i = 0; i < list.length; i++) {
@@ -1098,14 +1610,21 @@ function risks(stages) {
       let overlap = true;
       for (let k = i; k <= j; k++) if (list[k].mode === "sync") overlap = false;
       if (!overlap || list[i].kind !== "command" || list[j].kind !== "command") continue;
-      const shared = list[i].workspace === "shared" && list[j].workspace === "shared" ? "the worktree and the database" : "the database (same repository env)";
+      const a = list[i];
+      const b = list[j];
+      const tree = a.workspace === "shared" && b.workspace === "shared";
+      const sharedDb = databases.filter((d) => dbMode(a, d.id) === "run" && dbMode(b, d.id) === "run").map((d) => d.id);
+      const data = !databases.length || sharedDb.length > 0;
+      if (!tree && !data) continue;
+      const db = databases.length ? `the database${sharedDb.length > 1 ? "s" : ""} ${sharedDb.join(", ")}` : "the database";
+      const shared = tree && data ? `the worktree and ${db}` : tree ? "the worktree" : databases.length ? db : "the database (same repository env)";
       out.push(`${list[i].id} and ${list[j].id} can run at the same time and share ${shared}`);
     }
   }
   return out;
 }
 
-const REPO_FIELDS = { enabled: "enabled", merge: "auto-merge", baseBranch: "base branch", mergeMethod: "merge method", doNotMergeLabel: "never-merge label", postReport: "PR report" };
+const REPO_FIELDS = { enabled: "enabled", merge: "auto-merge", baseBranch: "base branch", mergeMethod: "merge method", doNotMergeLabel: "never-merge label", postReport: "PR report", incrementalRetries: "incremental retries" };
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 /** Ranges of 1-based numbers: [4, 5, 7] -> "4–5, 7". */
@@ -1128,6 +1647,7 @@ function jsonShapeProblem(value) {
   if (!isObject(value)) return "expected an object";
   if (!Array.isArray(value.stages)) return "\"stages\" must be a list";
   if (!isObject(value.env)) return "\"env\" must be an object";
+  if (value.databases !== undefined && !Array.isArray(value.databases)) return "\"databases\" must be a list";
   for (const [i, stage] of value.stages.entries()) {
     if (!isObject(stage) || typeof stage.id !== "string") return `stage ${i + 1} needs an "id"`;
     if (stage.kind === "command" && !Array.isArray(stage.steps)) return `stage ${stage.id}: "steps" must be a list`;
@@ -1140,6 +1660,7 @@ function draftChanges(original, draft) {
   const out = [];
   for (const [key, text] of Object.entries(REPO_FIELDS)) if (!same(original[key], draft[key])) out.push(text);
   if (!same(original.env, draft.env)) out.push("environment");
+  if (!same(original.databases || [], draft.databases || [])) out.push("databases");
   const before = new Map(original.stages.map((s) => [s.id, s]));
   const after = new Set(draft.stages.map((s) => s.id));
   for (const s of draft.stages) {
@@ -1296,6 +1817,7 @@ function renderRepo(main, name) {
     const bind = (key, input, parse) => {
       input.addEventListener("change", () => {
         draft[key] = parse ? parse(input) : input.value;
+        if (key === "postReport" && !draft.postReport) draft.incrementalRetries = false;
         render();
       });
       return input;
@@ -1311,13 +1833,17 @@ function renderRepo(main, name) {
           field("Base branch", bind("baseBranch", h("input", { value: draft.baseBranch }))),
           field("Merge method", bind("mergeMethod", h("select", {}, ["merge", "squash", "rebase"].map((m) => h("option", { value: m, selected: m === draft.mergeMethod }, METHODS[m]))))),
           field("Never-merge label", bind("doNotMergeLabel", h("input", { value: draft.doNotMergeLabel }))),
-          h("label", { class: "check wide" }, bind("postReport", switchInput({ checked: draft.postReport }), (i) => i.checked), "Post a report on the PR after each run")),
+          h("label", { class: "check wide" }, bind("postReport", switchInput({ checked: draft.postReport }), (i) => i.checked), "Post a report on the PR after each run"),
+          // The failed checks to retry first are read back from the last report: no report, no retries.
+          h("label", { class: `check wide${draft.postReport ? "" : " off"}` },
+            bind("incrementalRetries", switchInput({ checked: draft.postReport && draft.incrementalRetries, disabled: !draft.postReport }), (i) => i.checked),
+            "After a failed run, check first only what failed, and the rest once that passes")),
         h("p", { class: "muted small" }, "A pull request merges only when every enabled stage reports success, the head and the base are unchanged since the check, and it has no never-merge label."));
     } else if (tab === "env") {
       const envRows = Object.entries(draft.env);
       body = h("section", { class: "panel" },
         h("h2", {}, "Environment for pull request code"),
-        h("p", { class: "muted small" }, "Test values only: the code under test can read them and they are shown here. ${REVIEWBOT_STAGE}, ${REVIEWBOT_PR}, ${REVIEWBOT_SHA} and ${REVIEWBOT_WORKSPACE} are expanded."),
+        h("p", { class: "muted small" }, "Test values only: the code under test can read them and they are shown here. ${REVIEWBOT_STAGE}, ${REVIEWBOT_PR}, ${REVIEWBOT_PORT} (a port of this run alone, e.g. PORT=${REVIEWBOT_PORT}; ${REVIEWBOT_PORT_1} … _9 for more), ${REVIEWBOT_SLOT}, ${REVIEWBOT_SHA} and ${REVIEWBOT_WORKSPACE} are expanded."),
         envRows.map(([k, v], i) => h("div", { class: "kv" },
           h("input", { value: k, class: "mono", "aria-label": "Name", onchange: (e) => { const entries = Object.entries(draft.env); entries[i][0] = e.target.value.trim(); draft.env = Object.fromEntries(entries.filter(([key]) => key)); render(); } }),
           h("input", { value: v, class: "mono", "aria-label": `Value of ${k}`, onchange: (e) => { draft.env[k] = e.target.value; refreshSavebar(); } }),
@@ -1343,6 +1869,86 @@ function renderRepo(main, name) {
         h("button", { type: "button", role: "tab", "aria-selected": String(tab === id), class: tab === id ? "active" : "", onclick: () => { tab = id; render(); } }, text, count ? h("span", { class: "muted count" }, count) : null))),
       body);
     refreshSavebar();
+  };
+
+  /**
+   * The repository's databases: picked from the types of Settings → Databases; ReviewBot makes fresh
+   * ones for each run and drops them afterwards. Detect suggests them from the project's files.
+   */
+  const databasesPanel = () => {
+    const list = draft.databases || (draft.databases = []);
+    const uniqueDb = (base) => {
+      let id = base;
+      for (let n = 2; list.some((d) => d.id === id); n++) id = `${base}-${n}`;
+      return id;
+    };
+    // A stage's choices follow its database: renamed with it, dropped with it.
+    const renameDb = (db, id) => {
+      if (!id || id === db.id) return;
+      for (const st of draft.stages) if (st.databases && st.databases[db.id]) {
+        st.databases = { ...st.databases, [id]: st.databases[db.id] };
+        delete st.databases[db.id];
+      }
+      db.id = id;
+    };
+    const removeDb = (i) => {
+      const [db] = list.splice(i, 1);
+      for (const st of draft.stages) if (st.databases && st.databases[db.id]) {
+        st.databases = { ...st.databases };
+        delete st.databases[db.id];
+      }
+      render();
+    };
+    const row = (db, i) => {
+      const addVar = (value) => {
+        const name = value.trim().toUpperCase();
+        if (!name || db.env.includes(name)) return;
+        db.env = [...db.env, name];
+        render();
+      };
+      const varInput = h("input", { class: "mono var-input", placeholder: "+ VARIABLE", "aria-label": `Add a variable to ${db.id}`, onkeydown: (e) => { if (e.key === "Enter") { e.preventDefault(); addVar(e.target.value); } }, onchange: (e) => addVar(e.target.value) });
+      return h("div", { class: "db-row" },
+        h("div", { class: "fields" },
+          h("label", {}, "Id", h("input", { value: db.id, class: "mono", onchange: (e) => { renameDb(db, e.target.value.trim()); render(); } })),
+          h("label", {}, "Type", h("select", { onchange: (e) => { db.kind = e.target.value; refreshSavebar(); } }, DB_KINDS.map(([k, text]) => h("option", { value: k, selected: db.kind === k }, text)))),
+          h("div", { class: "db-vars-field" },
+            h("span", { class: "field-label" }, "Variables (get its address)"),
+            h("div", { class: "db-vars" },
+              db.env.map((v) => h("span", { class: "chip mono var-chip" }, v,
+                h("button", { type: "button", class: "chip-x", "aria-label": `Remove ${v} from ${db.id}`, onclick: () => { db.env = db.env.filter((x) => x !== v); render(); } }, "×"))),
+              varInput))),
+        h("div", { class: "muted small" }, "Named ", h("span", { class: "mono" }, `rb_${dbSlug(draft.repo)}_pr<N>_${dbSlug(db.id)}`), " · ",
+          h("button", { type: "button", class: "link danger", onclick: () => removeDb(i) }, "Remove")));
+    };
+    const add = () => {
+      const id = uniqueDb(list.length ? "db" : "main");
+      list.push({ id, kind: "postgresql", env: [list.length ? `${dbSlug(id).toUpperCase()}_DATABASE_URL` : "DATABASE_URL"] });
+      render();
+    };
+    const detect = async () => {
+      const data = await act(() => api("POST", `/repos/${draft.repo}/databases/detect`));
+      if (!data) return;
+      const chosen = await chooseDetected(data, list);
+      if (!chosen.length) return;
+      let added = 0;
+      for (const d of chosen) {
+        // A variable already set by a database (also one added just before) stays with it; a database left without any is skipped.
+        const env = d.env.filter((v) => !list.some((x) => x.env.includes(v)));
+        if (!env.length) continue;
+        list.push({ id: uniqueDb(d.id), kind: d.kind, env });
+        added++;
+      }
+      render();
+      toast(added ? `${added} database${added > 1 ? "s" : ""} added. Save to keep ${added > 1 ? "them" : "it"}.` : "Nothing new: their variables are taken already.");
+    };
+    return h("section", { class: "panel stack", "aria-labelledby": "dbs-h" },
+      h("div", { class: "panel-head" },
+        h("h2", { id: "dbs-h" }, "Databases ", h("span", { class: "muted" }, String(list.length))),
+        h("div", { class: "row" },
+          h("button", { class: "small", title: "Look for them in the project's files on its base branch", onclick: detect }, "Detect"),
+          h("button", { class: "small", onclick: add }, "+ Database"))),
+      h("p", { class: "muted small" }, "Each run gets fresh, empty databases, dropped afterwards (also after a failure or a cancel); the stages find them in these variables. Migrations and seeds stay in your steps. A stage can take one of its own, or none, in its editor below."),
+      list.length ? list.map(row) : h("div", { class: "empty" }, "None: the stages use the repository env as it is. Detect looks for them in the project."));
   };
 
   /** The whole repository as JSON; every valid edit becomes the draft, saved with the save bar. */
@@ -1371,25 +1977,39 @@ function renderRepo(main, name) {
   const pipeline = () => {
     const groups = flowGroups(draft.stages);
     // Each stage in the diagram opens its editor below.
-    const node = (s) => h("button", { type: "button", class: `node${s.mode === "sync" ? " gate-node" : ""}`, "aria-label": `Open stage ${s.name || s.id} (${s.mode})`, title: "Open this stage below", onclick: () => showStage(s) },
-      h("div", { class: "head" }, h("strong", {}, s.name || s.id), chip(s.mode === "sync" ? "sync · gate" : s.mode, s.mode)),
-      h("div", { class: "status-id" }, `reviewbot/${s.id}`));
+    const dbs = draft.databases || [];
+    const node = (s) => {
+      const own = dbs.filter((d) => dbMode(s, d.id) === "own").map((d) => d.id);
+      return h("button", { type: "button", class: `node${s.mode === "sync" ? " gate-node" : ""}`, "aria-label": `Open stage ${s.name || s.id} (${s.mode})`, title: "Open this stage below", onclick: () => showStage(s) },
+        h("div", { class: "head" }, h("strong", {}, s.name || s.id), chip(s.mode === "sync" ? "sync · gate" : s.mode, s.mode)),
+        h("div", { class: "status-id" }, `reviewbot/${s.id}`),
+        own.length ? h("div", { class: "own-db" }, `own: ${own.join(", ")}`) : null);
+    };
+    // The run's databases: made before the first stage, dropped after the last.
+    const runDbs = dbs.filter((d) => draft.stages.some((s) => s.enabled && dbMode(s, d.id) === "run")).map((d) => d.id);
+    const dbNode = (text) => h("div", { class: "node db-node" }, h("div", { class: "kicker" }, "Databases"), h("div", { class: "small" }, text));
     const arrow = () => h("span", { class: "arrow", "aria-hidden": "true" }, icon("arrow"));
     const flow = [h("div", { class: "node" }, h("div", { class: "kicker" }, "Trigger"), h("div", { class: "small" }, "PR opened or pushed"))];
+    if (runDbs.length) flow.push(arrow(), dbNode(`create ${runDbs.join(", ")}`));
     for (const g of groups) flow.push(arrow(), g.length === 1 ? node(g[0]) : h("div", { class: "group" }, h("div", { class: "kicker" }, "in parallel"), g.map(node)));
+    if (runDbs.length) flow.push(arrow(), dbNode("drop, also after a failure"));
     flow.push(arrow(), h("div", { class: "node merge" }, h("div", { class: "kicker" }, draft.merge ? "Merge" : "Report"), h("div", { class: "small" }, draft.merge ? "if every stage passed" : "statuses only")));
     const disabled = draft.stages.filter((s) => !s.enabled).length;
-    const stageRisks = risks(draft.stages);
+    const stageRisks = risks(draft.stages, draft.databases || []);
     return h("div", { class: "stack" },
       h("section", { class: "panel", "aria-labelledby": "flow-h" },
         h("div", { class: "panel-head" }, h("h2", { id: "flow-h" }, "How a pull request flows"),
           h("span", { class: "muted small" }, `After a failure: ${state.config.settings.onFailure === "cancel" ? "cancel running stages" : "let running stages finish"} (Settings)`)),
-        h("div", { class: "flow" }, flow),
+        snakeFlow(h("div", { class: "flow" }, flow)),
         h("p", { class: "muted small" },
           "Stages run top to bottom. Neighbouring ", h("strong", {}, "async"), " stages run in parallel. A ",
           h("strong", {}, "sync"), " stage runs alone: it waits until every stage above it succeeded, and the stages below it wait for it. After the first failure nothing new starts.",
+          runDbs.length ? " The databases are made before the first stage and dropped after the last." : "",
           disabled ? ` ${disabled} disabled stage${disabled > 1 ? "s are" : " is"} not shown.` : "")),
-      stageRisks.map((r) => h("div", { class: "warn" }, "⚠ ", r, ". Give one of them workspace “own” and its own database (e.g. a DATABASE_URL with ${REVIEWBOT_STAGE}), or make the later one sync.")),
+      stageRisks.map((r) => h("div", { class: "warn" }, "⚠ ", r, (draft.databases || []).length
+        ? ". Give one of them workspace “own” and its own database (in its editor below), or make the later one sync."
+        : ". Give one of them workspace “own” and its own database (Databases below, or a DATABASE_URL with ${REVIEWBOT_STAGE}), or make the later one sync.")),
+      databasesPanel(),
       h("div", { class: "panel-head stages-head" },
         h("h2", {}, "Stages ", h("span", { class: "muted" }, String(draft.stages.length))),
         h("div", { class: "row" },
@@ -1440,7 +2060,10 @@ function renderRepo(main, name) {
 
   /** What a collapsed stage does, in chips. */
   const summary = (s) => {
-    if (s.kind === "command") return [chip(s.workspace === "own" ? "own checkout" : "shared worktree"), chip(`${s.steps.length} step${s.steps.length === 1 ? "" : "s"}`)];
+    if (s.kind === "command") {
+      const own = (draft.databases || []).filter((d) => dbMode(s, d.id) === "own").map((d) => d.id);
+      return [chip(s.workspace === "own" ? "own checkout" : "shared worktree"), own.length ? chip(`own ${own.join(", ")}`) : null, chip(`${s.steps.length} step${s.steps.length === 1 ? "" : "s"}`)];
+    }
     const extras = s.lockfileCheck ? "lockfile check" : "";
     const provider = stageProviderOf(s);
     return [chip(`${provider ? provider.name : "?"} · ${s.model || (provider ? provider.model : "")} · ${s.batchLines} lines/batch`), h("span", { class: "muted small" }, extras)];
@@ -1511,7 +2134,30 @@ function renderRepo(main, name) {
             ["shared", "shared", "The job's test-merge worktree, shared with other stages"],
             ["own", "own checkout", "A separate checkout of the same commit"],
           ])
-        : null);
+        : null,
+      null);
+    // Which databases the stage gets: the run's (default), one of its own, or none.
+    const dbs = draft.databases || [];
+    const DB_HINTS = { run: "shared with the other stages of the run", own: "made right before this stage, dropped right after it", none: "this stage does not get it" };
+    const databasesBlock = s.kind === "command" && dbs.length
+      ? h("div", { class: "stage-dbs-block" },
+          h("div", { class: "kicker" }, "Databases"),
+          h("div", { class: "stage-dbs" }, dbs.map((db) => {
+            const mode = dbMode(s, db.id);
+            return h("div", { class: "stage-db" },
+              h("span", { class: "mono" }, db.id),
+              h("span", { class: "muted small" }, dbKindLabel(db.kind)),
+              segmented(`Database ${db.id} for ${s.id}`, mode, (e) => {
+                const next = { ...(s.databases || {}) };
+                // "run" is the default: left out, so a stage that says nothing stays as it was.
+                if (e.target.value === "run") delete next[db.id];
+                else next[db.id] = e.target.value;
+                s.databases = next;
+                render();
+              }, [["run", "run's", DB_HINTS.run], ["own", "own", DB_HINTS.own], ["none", "none", DB_HINTS.none]]),
+              h("span", { class: "muted small" }, DB_HINTS[mode]));
+          })))
+      : null;
     let body;
     if (s.kind === "command") {
       const showAll = allSteps.has(s) || s.steps.length <= VISIBLE_STEPS + 1;
@@ -1548,7 +2194,7 @@ function renderRepo(main, name) {
         h("label", {}, "Project instructions for the reviewer (coverage rules and the answer format are added by ReviewBot)",
           h("textarea", { rows: 10, onchange: set("instructions") }, s.instructions)));
     }
-    editor.append(head, h("div", { class: "body" }, common, body));
+    editor.append(head, h("div", { class: "body" }, common, databasesBlock, body));
     return editor;
   };
 
@@ -1568,6 +2214,62 @@ const addressHint = (kind) => (kind.address && kind.address.preset) || (kind.add
  * The kinds come from the server (one per folder of src/ai/providers/). Keys are write-only: the
  * server only says whether one is set and its last four characters.
  */
+/** Badge text and class of a database server's state. */
+const DB_STATES = {
+  "not-downloaded": ["not downloaded", "idle"],
+  stopped: ["stopped", "idle"],
+  downloading: ["downloading", "running"],
+  starting: ["starting", "running"],
+  running: ["running", "running"],
+  stopping: ["stopping", "idle"],
+  error: ["error", "error"],
+  external: ["your own server", "ok"],
+  unavailable: ["no updater", "warn"],
+};
+
+/** Settings → Databases: the types a repository can ask for, and the state of their servers. */
+function databasesSection() {
+  const section = h("section", { class: "panel", id: "s-databases", "aria-labelledby": "db-h" });
+  const MEMORY = [512, 1024, 2048, 4096, 8192];
+  const card = (sv) => {
+    const [stateText, stateCls] = DB_STATES[sv.state] || [sv.state, "idle"];
+    const idle = h("input", { type: "number", min: "0", max: "1440", value: sv.idleMinutes, "aria-label": `Stop ${sv.label} after idle (minutes)` });
+    const memory = h("select", { "aria-label": `Memory limit of ${sv.label}` },
+      [...new Set([...MEMORY, sv.memoryMb])].sort((a, b) => a - b).map((m) => h("option", { value: m, selected: m === sv.memoryMb }, m >= 1024 ? `${m / 1024} GB` : `${m} MB`)));
+    const save = async (e) => {
+      e.preventDefault();
+      if (await act(() => api("PUT", "/settings", { databases: { [sv.kind]: { idleMinutes: Number(idle.value), memoryMb: Number(memory.value) } } }), "Saved")) await loadConfig();
+    };
+    const kv = (k, v) => [h("span", { class: "muted small" }, k), h("span", { class: "small" }, v)];
+    const used = sv.usedBy.length ? sv.usedBy.map((u) => `${u.repo.split("/").pop()} (${u.databases.join(", ")})`).join(" · ") : "no repository yet";
+    return h("div", { class: "provider" },
+      h("div", { class: "provider-head" },
+        h("strong", {}, sv.label), chip(sv.version), badge(stateText, stateCls), h("span", { class: "spacer" }),
+        sv.state === "running" && !sv.databases.length
+          ? h("button", { class: "small", type: "button", onclick: () => act(() => api("POST", `/databases/${sv.kind}/stop`), `${sv.label} stops`) }, "Stop now")
+          : null),
+      h("div", { class: "kv-grid" },
+        kv("Used by", used),
+        kv("Databases now", sv.databases.length ? h("span", { class: "mono" }, sv.databases.join(", ")) : "none"),
+        sv.state === "external" ? kv("Server", "REVIEWBOT_POSTGRESQL_URL: ReviewBot uses your server and starts or stops nothing") : kv("Image", sv.imageSize ? `downloaded · ${Math.round(sv.imageSize / 1e6)} MB` : "downloaded on first use"),
+        sv.step ? kv("Now", sv.step) : null,
+        sv.error ? kv("Last error", sv.error) : null,
+        sv.state === "unavailable" ? kv("Note", "The updater starts the server and does not report (see Updates).") : null),
+      sv.state === "external" ? null : h("form", { class: "fields", onsubmit: save },
+        h("label", {}, "Stop after idle (minutes; 0 keeps it running)", idle),
+        h("label", {}, "Memory limit (its databases live in memory)", memory),
+        h("div", { class: "row" }, h("button", { type: "submit" }, "Save"))));
+  };
+  const render = (servers) => section.replaceChildren(
+    h("h2", { id: "db-h" }, "Databases"),
+    h("p", { class: "muted small" }, "Database types a repository can ask for (Repository → Pipeline → Databases). ReviewBot makes a fresh database for each run, or each stage that wants its own, and drops it afterwards, so pull requests checked at the same time never share one. A server starts when a run first needs it, is downloaded on first use, and keeps its data in memory only."),
+    servers.length ? h("div", { class: "providers" }, servers.map(card)) : h("div", { class: "empty" }, "Databases are not available in this ReviewBot."),
+    h("p", { class: "muted small" }, "At start ReviewBot drops databases left behind by runs it did not finish (names starting with ", h("span", { class: "mono" }, "rb_"), ")."));
+  live.databases = render;
+  act(() => api("GET", "/databases")).then((servers) => { if (servers) render(servers); });
+  return section;
+}
+
 function aiSection() {
   const section = h("section", { class: "panel", id: "s-review", "aria-labelledby": "ai-h" });
   const load = async () => {
@@ -1586,7 +2288,7 @@ function aiSection() {
     const kinds = new Map(data.kinds.map((k) => [k.kind, k]));
     const card = (p) => {
       // A configured provider whose folder was removed: shown, but it cannot review.
-      const kind = kinds.get(p.kind) || { label: p.kind, defaultModel: "", address: "none", needsKey: false, keyHint: "", maxOutputTokens: false };
+      const kind = kinds.get(p.kind) || { label: p.kind, defaultModel: "", address: "none", needsKey: false, keyHint: "", maxOutputTokens: false, reasoning: [] };
       const isDefault = data.defaultProvider === p.id;
       const draft = { ...p };
       delete draft.key;
@@ -1594,6 +2296,11 @@ function aiSection() {
       const model = h("input", { value: p.model, placeholder: kind.defaultModel, class: "mono", "aria-label": "Model" });
       const url = h("input", { value: p.baseUrl, placeholder: addressHint(kind), class: "mono", "aria-label": "Address" });
       const tokens = h("input", { type: "number", min: "256", value: p.maxOutputTokens, "aria-label": "Max answer tokens" });
+      const levels = kind.reasoning || [];
+      const reasoning = h("select", { "aria-label": "Reasoning" },
+        h("option", { value: "" }, "Model default"),
+        [...levels, ...(p.reasoning && !levels.includes(p.reasoning) ? [p.reasoning] : [])].map((l) => h("option", { value: l }, l)));
+      reasoning.value = p.reasoning || "";
       const keyInput = h("input", { type: "password", autocomplete: "new-password", placeholder: p.key.set ? `set · …${p.key.hint}` : "not set", "aria-label": `API key for ${p.name}` });
       const users = used(p.id);
       return h("div", { class: "provider" },
@@ -1603,19 +2310,22 @@ function aiSection() {
           p.installed === false ? h("span", { class: "badge warn", title: `No folder src/ai/providers/${p.kind}: review stages that use it fail` }, "not installed") : null,
           isDefault ? badge("default", "ok") : h("button", { class: "small", type: "button", onclick: () => after(api("PUT", "/ai/default", { id: p.id }), `${p.name} is the default`) }, "Make default"),
           h("span", { class: "spacer" }),
+          p.memory ? h("span", { class: "muted small", title: p.memory.learned ? `The 90th percentile of the last ${p.memory.measured} measured batches of ${p.model}, plus 10%` : `The provider's estimate until ${p.model} has 5 measured batches` },
+            `~${num(p.memory.mb)} MB per batch${p.memory.learned ? ` · ${p.memory.measured} measured` : p.memory.measured ? ` · ${p.memory.measured}/5 measured` : " · estimate"}`) : null,
           users.length ? h("span", { class: "muted small", title: users.join(", ") }, `used by ${users.length} stage${users.length > 1 ? "s" : ""}`) : null,
           menu(`Actions for ${p.name}`, [{ text: "Delete provider", danger: true, disabled: isDefault || users.length > 0, onclick: () => {
             askConfirm(`Delete ${p.name} and its stored key?`, "Delete provider").then((yes) => yes && after(api("DELETE", `/ai/providers/${p.id}`), "Deleted"));
           } }])),
         h("form", { class: "fields", onsubmit: (e) => {
           e.preventDefault();
-          after(api("POST", "/ai/providers", { ...draft, name: name.value.trim(), model: model.value.trim(), baseUrl: url.value.trim(), maxOutputTokens: Number(tokens.value) }),
+          after(api("POST", "/ai/providers", { ...draft, name: name.value.trim(), model: model.value.trim(), baseUrl: url.value.trim(), maxOutputTokens: Number(tokens.value), reasoning: reasoning.value }),
             (r) => (r.keysRemoved && r.keysRemoved.length ? "Saved. The kind or address changed, so its stored key was removed: enter it again." : "Provider saved"));
         } },
           h("label", {}, "Name", name),
           h("label", {}, "Model", model),
           kind.address === "none" ? null : h("label", {}, kind.address === "required" ? "Address (required)" : "Address (empty: the default)", url),
           kind.maxOutputTokens ? h("label", {}, "Max answer tokens", tokens) : null,
+          levels.length || p.reasoning ? h("label", { title: "How hard the model thinks. Higher levels are slower, cost more and use more of the answer tokens." }, "Reasoning", reasoning) : null,
           h("div", { class: "row" }, h("button", { type: "submit" }, "Save"))),
         h("form", { class: "key-row", onsubmit: (e) => {
           e.preventDefault();
@@ -1785,7 +2495,7 @@ async function renderSettings(main) {
     refreshSave();
   };
   live.tokens = (list) => tokenTable.replaceChildren(tokenRows(list));
-  const sections = [["s-queue", "Queue and merging"], ["s-review", "AI review"], ["s-system", "System"], ["s-mcp", "MCP tokens"], ["s-password", "Admin password"]];
+  const sections = [["s-queue", "Queue and merging"], ["s-review", "AI review"], ["s-databases", "Databases"], ["s-system", "System"], ["s-mcp", "MCP tokens"], ["s-password", "Admin password"]];
   const toc = h("nav", { class: "toc", "aria-label": "Settings sections" }, sections.map(([id, text], i) =>
     h("a", { href: "#/settings", "data-target": id, class: i === 0 ? "on" : null, onclick: (e) => { e.preventDefault(); document.getElementById(id).scrollIntoView({ behavior: "smooth", block: "start" }); } }, text)));
   const copyButton = (text) => h("button", { class: "small", type: "button", onclick: () => act(() => navigator.clipboard.writeText(text), "Copied") }, "Copy");
@@ -1796,15 +2506,26 @@ async function renderSettings(main) {
       h("div", { class: "col-main" },
         h("section", { class: "panel", id: "s-queue" },
           h("h2", {}, "Queue and merging"),
-          setting("Queue paused", "Nothing new starts. The running pull request finishes.",
+          setting("Queue paused", "Nothing new starts. The running pull requests finish.",
             bind("paused", switchInput({ checked: s.paused, "aria-label": "Queue paused" }), (i) => i.checked)),
+          setting("Parallel runs", "Pull requests checked at the same time, each in its own worktree. Runs of one repository share its env: give it its databases (Repository → Pipeline → Databases) and PORT=${REVIEWBOT_PORT}, or set 1.",
+            bind("maxParallelRuns", h("input", { type: "number", min: "1", max: "20", value: s.maxParallelRuns, class: "w-num", "aria-label": "Parallel runs" }), (i) => Number(i.value))),
+          setting("Parallel AI review batches", "AI review batches running at the same time, all runs and AI providers together, shared evenly between the runs. Batches that run a process here (a CLI provider) also count against the memory budget below.",
+            bind("maxParallelBatches", h("input", { type: "number", min: "1", max: "100", value: s.maxParallelBatches, class: "w-num", "aria-label": "Parallel AI review batches" }), (i) => Number(i.value))),
           setting("Merging enabled", "Master switch for all repositories. Off: ReviewBot only posts statuses.",
             bind("mergeEnabled", switchInput({ checked: s.mergeEnabled, "aria-label": "Merging enabled" }), (i) => i.checked)),
-          setting("After a stage fails", "What happens to the stages that are still running.",
+          setting("After a stage fails", "What happens to the stages that are still running. With incremental retries, full runs and retries of what failed always finish them.",
             bind("onFailure", h("select", { "aria-label": "After a stage fails" },
               h("option", { value: "finish", selected: s.onFailure === "finish" }, "Let running stages finish"),
-              h("option", { value: "cancel", selected: s.onFailure === "cancel" }, "Cancel running stages"))))),
+              h("option", { value: "cancel", selected: s.onFailure === "cancel" }, "Cancel running stages")))),
+          setting("AI findings that block", "AI reviews rate each finding critical, high, medium, low or notice. Findings at or above this block the merge, are posted on the pull request (each marked with its severity) and are retried first next time; the ones below are only kept in the run log.",
+            bind("minSeverity", h("select", { "aria-label": "Minimum severity of AI findings" },
+              [["critical", "Critical only"], ["high", "High and critical"], ["medium", "Medium and up"], ["low", "Low and up"], ["notice", "All, notices included"]].map(([name, text]) =>
+                h("option", { value: name, selected: s.minSeverity === name }, text))), (i) => i.value)),
+          setting("AI review memory budget", "Memory planned for AI review batches that run a process here (a CLI provider), all runs together: as many run at once as fit, shared evenly between the runs. Each counts with what such batches were measured to take (shown per provider under AI review). API batches run on the provider's machines and take none of it. An estimate to plan with, not a limit.",
+            [bind("reviewMemoryBudgetMb", h("input", { type: "number", min: "256", step: "256", value: s.reviewMemoryBudgetMb, class: "w-num", "aria-label": "AI review memory budget" }), (i) => Number(i.value)), h("span", { class: "muted" }, "MB")])),
         aiSection(),
+        databasesSection(),
         h("section", { class: "panel", id: "s-system" },
           h("h2", {}, "System"),
           setting("Catch-up scan", "While webhooks are down, look for new pushes every N minutes. 0 turns it off.",
@@ -1817,26 +2538,30 @@ async function renderSettings(main) {
         h("section", { class: "panel", id: "s-mcp" },
           h("h2", {}, "MCP tokens"),
           h("p", { class: "muted small" }, "AI agents administer ReviewBot through the MCP endpoint ", h("code", {}, `${origin}/mcp`),
-            " (Streamable HTTP) with a bearer token. A token can do everything this UI can; it is shown once. For Claude Code there is a plugin: it connects this server and adds a skill that knows how to use it. Create a token to get its install command."),
+            " (Streamable HTTP) with a bearer token. A token can do everything this UI can; it is shown once. For Claude Code there is a plugin: it connects this server and adds a skill that knows how to use it. Create a token to get its install command, with the address and the token filled in."),
           h("form", {
             class: "row token-form",
             onsubmit: async (e) => {
               e.preventDefault();
               const res = await act(() => api("POST", "/tokens", { name: tokenName.value }));
               if (!res) return;
-              const install = `claude plugin install reviewbot --marketplace ${PLUGIN_MARKETPLACE}`;
+              // One command sets up everything: the plugin (server and skill) with this address and token.
+              const install = `claude plugin install reviewbot --marketplace ${PLUGIN_MARKETPLACE} --config "reviewbot_url=${origin}" --config "reviewbot_token=${res.token}"`;
               const command = `claude mcp add --transport http reviewbot ${origin}/mcp --header "Authorization: Bearer ${res.token}"`;
               const row = (text) => h("div", { class: "secret-row" }, h("div", { class: "secret" }, text), copyButton(text));
               tokenName.value = "";
               created.replaceChildren(h("div", { class: "created" },
-                h("div", { class: "small" }, "The token. Copy it now; it is not shown again."),
-                row(res.token),
-                h("div", { class: "small" }, h("strong", {}, "Claude Code plugin"), " (the server and the ReviewBot skill). Run this in a terminal; when Claude Code asks, enter the address and the token:"),
+                h("div", { class: "small" }, h("strong", {}, "Claude Code"), ": run this one command in a terminal. It installs the plugin (this server and the ReviewBot skill) with this address and token, nothing else to enter. Copy it now: the token is not shown again."),
                 row(install),
-                row(origin),
-                h("div", { class: "small" }, "Inside a Claude Code session the same is ", h("code", {}, `/plugin install reviewbot --marketplace ${PLUGIN_MARKETPLACE}`), "."),
-                h("div", { class: "small" }, h("strong", {}, "Other MCP clients"), ", or Claude Code without the plugin:"),
-                row(command)));
+                h("div", { class: "small" }, "The token is kept in your system's credential store. Updates: ", h("code", {}, "claude plugin update reviewbot@reviewbot"),
+                  ", or turn on auto-update under ", h("code", {}, "/plugin"), " → Marketplaces (it is off for this marketplace)."),
+                h("details", { class: "small" },
+                  h("summary", {}, "The token alone, and other MCP clients"),
+                  h("div", { class: "small" }, "The token:"),
+                  row(res.token),
+                  h("div", { class: "small" }, "Other MCP clients use ", h("code", {}, `${origin}/mcp`), " with the header ", h("code", {}, "Authorization: Bearer <token>"),
+                    ". Claude Code without the plugin (not together with it, or the server is connected twice):"),
+                  row(command))));
               const list = await act(() => api("GET", "/tokens"));
               if (list) tokenTable.replaceChildren(tokenRows(list));
             },
@@ -1876,19 +2601,21 @@ function until(ms) {
 const UPDATE_LEVELS = { ok: "ok", error: "error", info: "idle" };
 const imageText = (image) => (image && (image.version || (image.id || "").replace(/^sha256:/, "").slice(0, 12))) || "—";
 const sameImage = (s) => !!s && !!s.latest.id && s.latest.id === s.current.id;
+const capital = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 
 /** One sentence on what the updater is doing, or what it waits for. */
 function updaterLine(u) {
   const s = u.status;
   if (u.pending) return u.pending.action === "update" ? "Update requested: the updater picks it up within seconds." : "Check requested: the updater picks it up within seconds.";
   if (!s) return "";
-  if (s.state === "checking") return "Checking the registry…";
-  if (s.state === "updating") return "Switching to the new image: ReviewBot restarts, and this page reconnects by itself.";
+  if (s.state === "checking") return s.step ? `${capital(s.step)}…` : "Checking the registry…";
+  if (s.state === "updating") return `Installing ${imageText(s.latest)}${s.step ? `: ${s.step}` : ""}… ReviewBot restarts, and this page reloads by itself.`;
   if (s.state === "waiting-window") return `A new version waits for the update window (${u.settings.window} UTC).`;
   if (s.state === "waiting-idle") {
-    const job = state.status && state.status.running;
+    const jobs = state.status ? state.status.running : [];
     const deadline = Date.parse(s.deadline);
-    return `A new version waits until ${job ? `${job.repo.split("/").pop()}#${job.number} is checked` : "ReviewBot is idle"}${Number.isNaN(deadline) ? "." : `; at the latest ${until(deadline)} (the running check is then interrupted and runs again after the restart).`}`;
+    const what = jobs.length === 1 ? `${jobName(jobs[0])} is checked` : jobs.length ? `the ${jobs.length} running checks finish` : "ReviewBot is idle";
+    return `A new version waits until ${what}${Number.isNaN(deadline) ? "." : `; at the latest ${until(deadline)} (the running check is then interrupted and runs again after the restart).`}`;
   }
   // A failed update is explained in the callout above.
   if (s.state === "error" && s.lastCheckOk && s.latest.id && !sameImage(s)) return "";
@@ -1900,6 +2627,7 @@ function updaterLine(u) {
 async function renderUpdates(main) {
   let u = await act(() => api("GET", "/updater"));
   if (!u || currentPage() !== "updates") return;
+  watchUpdate(u);
   const notice = h("div", { class: "stack" });
   const tiles = h("section", { class: "tiles", "aria-label": "Updater status" });
   const line = h("p", { class: "updater-line" });
@@ -1912,8 +2640,12 @@ async function renderUpdates(main) {
     const wait = u.settings.maxWaitMinutes;
     const message = `Switch to the newest image now? ReviewBot restarts once it is idle${wait ? ` (a running check gets at most ${wait} min)` : " (a running check is interrupted)"}. This ignores the update window and the automatic switch.`;
     if (!(await askConfirm(message, "Update now"))) return;
-    const r = await act(() => api("POST", "/updater/actions", { action: "update" }), "Update requested");
-    if (r) show(r);
+    const r = await act(() => api("POST", "/updater/actions", { action: "update" }));
+    if (!r) return;
+    // From here the page is covered until the new version runs (or the update turns out not needed).
+    restart.requested = true;
+    watchUpdate(r);
+    show(r);
   } }, "Update now");
 
   // The settings, edited here and saved together, like the other settings.
@@ -1989,7 +2721,7 @@ async function renderUpdates(main) {
 
     line.textContent = updaterLine(u);
     line.hidden = !line.textContent;
-    line.className = `updater-line ${fresh ? "has-update" : ""}`;
+    line.className = `updater-line ${fresh || (s && (s.state === "checking" || s.state === "updating")) ? "has-update" : ""}`;
     checkButton.disabled = !u.mounted;
     updateButton.disabled = !u.mounted;
 
@@ -2055,7 +2787,7 @@ async function renderUpdates(main) {
 
 // Keeps the elapsed times of running stages current between events.
 setInterval(() => {
-  if (currentPage() === "dashboard" && state.status && state.status.running) {
+  if (currentPage() === "dashboard" && state.status && state.status.running.length) {
     renderRunning();
     renderSummary();
   }

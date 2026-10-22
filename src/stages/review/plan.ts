@@ -99,7 +99,7 @@ export function lockfileRegistryIssues(lockText: string | null): string[] {
   return issues;
 }
 
-/** Adds the lockfile check to the review: any foreign `resolved` URL blocks. */
+/** Adds the lockfile check to the review: any foreign `resolved` URL blocks, as a critical finding. */
 export function withLockfileFindings(review: ReviewVerdict, issues: readonly string[]): ReviewVerdict {
   if (!issues.length) return review;
   const listed = issues.slice(0, 20).map((i) => `- ${i}`).join("\n");
@@ -108,7 +108,7 @@ export function withLockfileFindings(review: ReviewVerdict, issues: readonly str
     verdict: review.verdict === "not_reviewed" ? "not_reviewed" : "request_changes",
     blockingIssues: review.blockingIssues + 1,
     summary: `${review.summary}\n\n**package-lock.json:** ${issues.length} problem(s) found by the registry check.`,
-    comments: [...review.comments, { path: "package-lock.json", line: 1, body: `Blocking: lockfile registry check failed:\n${listed}${more}` }],
+    comments: [...review.comments, { path: "package-lock.json", line: 1, severity: "critical", body: `The lockfile registry check failed:\n${listed}${more}` }],
   };
 }
 
@@ -123,8 +123,8 @@ export type BatchResult = { batch: Batch; review: ReviewVerdict; fullyRead: bool
 
 /**
  * One batch verdict from its attempts. Coverage adds up over attempts, so findings must too: any
- * requested change wins, blockers keep the highest count, every comment is kept. A retry that only
- * read the missed lines can never wash out what an earlier attempt found.
+ * requested change wins, every comment is kept. A retry that only read the missed lines can never
+ * wash out what an earlier attempt found. What blocks is graded afterwards (gradeVerdict).
  */
 export function mergeAttempts(attempts: readonly ReviewVerdict[]): ReviewVerdict {
   const real = attempts.filter((a) => a.verdict !== "not_reviewed");
@@ -137,7 +137,7 @@ export function mergeAttempts(attempts: readonly ReviewVerdict[]): ReviewVerdict
   const comments = attempts
     .flatMap((a) => a.comments)
     .filter((c) => {
-      const key = `${c.path}:${c.line}:${c.body}`;
+      const key = `${c.path}:${c.line}:${c.severity}:${c.body}`;
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
@@ -166,13 +166,32 @@ export function combineBatchResults(results: readonly BatchResult[], skipped: re
   const changes = results.some((r) => r.review.verdict === "request_changes") || blockingIssues > 0;
   const verdict: ReviewVerdict["verdict"] = unread.length ? "not_reviewed" : changes ? "request_changes" : "approve";
   const files = results.reduce((n, r) => n + r.batch.files.length, 0);
+  if (verdict === "approve") {
+    const summary = `Approved: ${files} files in ${results.length} batch${results.length === 1 ? "" : "es"}; every line of each batch diff was read.`;
+    return { verdict, blockingIssues, summary, comments };
+  }
+  // Only what failed, and only enough to find it: the batches with their files and the start of
+  // their summary, for the run details. The report on GitHub lists only the findings.
+  const failing = results.filter((r) => !r.fullyRead || r.review.verdict !== "approve" || r.review.blockingIssues > 0);
   const summary = [
-    `Reviewed ${files} files in ${results.length} batch${results.length === 1 ? "" : "es"}${unread.length ? "." : "; every line of each batch diff was read."}`,
     unread.length ? `Not fully reviewed: batch ${unread.map((r) => r.batch.index).join(", ")}.` : "",
-    skipped.length ? `Not reviewed line by line (generated or reference files): ${skipped.length} files.` : "",
-    ...results.map((r) => `**Batch ${r.batch.index}** (${r.batch.files.length} files, ${r.review.verdict}): ${r.review.summary}`),
+    ...failing.map((r) => `**Batch ${r.batch.index}** (${fileList(r.batch.files)}): ${brief(r.review.summary)}`),
   ]
     .filter(Boolean)
-    .join("\n\n");
+    .join("\n");
   return { verdict, blockingIssues, summary, comments };
+}
+
+const BRIEF_CHARS = 300;
+
+/** The first line of a batch summary, cut at BRIEF_CHARS. */
+function brief(text: string): string {
+  const line = text.trim().split("\n").find((l) => l.trim()) ?? "";
+  return line.length > BRIEF_CHARS ? `${line.slice(0, BRIEF_CHARS - 1)}…` : line;
+}
+
+/** At most three file names of a batch, and how many more. */
+function fileList(files: readonly string[]): string {
+  const shown = files.slice(0, 3).map((f) => `\`${f.replace(/`/g, "'")}\``).join(", ");
+  return files.length > 3 ? `${shown} +${files.length - 3}` : shown;
 }

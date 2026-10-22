@@ -7,17 +7,25 @@ export const provider: AiProviderModule = {
   label: "Anthropic API",
   order: 10,
   description: "Claude models through Anthropic's API. Needs an API key.",
-  defaultModel: "claude-opus-5-5",
+  defaultModel: "claude-sonnet-5-5",
   address: { preset: PRESET },
   needsKey: true,
   keyHint: "An Anthropic API key (sk-ant-…).",
   maxOutputTokens: true,
-  starter: { id: "anthropic", name: "Anthropic", model: "claude-opus-5-5" },
+  reasoning: ["low", "medium", "high", "xhigh", "max"],
+  starter: { id: "anthropic", name: "Anthropic", model: "claude-sonnet-5-5", reasoning: "high" },
   async complete(r, fetchImpl) {
     const res = await fetchImpl(`${addressOf(r.provider, provider)}/v1/messages`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-api-key": r.key ?? "", "anthropic-version": "2023-06-01" },
-      body: JSON.stringify({ model: r.model, max_tokens: r.provider.maxOutputTokens, temperature: 0, system: r.system, messages: [{ role: "user", content: r.user }] }),
+      // No temperature: current Claude models reject one. The effort sets how hard the model thinks.
+      body: JSON.stringify({
+        model: r.model,
+        max_tokens: r.provider.maxOutputTokens,
+        system: r.system,
+        messages: [{ role: "user", content: r.user }],
+        ...(r.provider.reasoning ? { output_config: { effort: r.provider.reasoning } } : {}),
+      }),
       signal: r.signal,
     });
     if (!res.ok) throw await apiFailure(res, r.provider.name);

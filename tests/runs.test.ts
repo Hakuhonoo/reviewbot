@@ -1,4 +1,4 @@
-import { mkdtempSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -21,7 +21,7 @@ describe("run history filters", () => {
     const runs = store();
     runs.save(record({ id: "a", number: 10, title: "Add SLA alerts", sha: "9c1e47a000", status: "merged" }));
     runs.save(record({ id: "b", number: 11, title: "Fix timezone", sha: "5a3f9b1000", status: "failed" }));
-    runs.save(record({ id: "c", number: 12, title: "Upgrade Prisma", status: "error", stages: [{ id: "review", name: "Review", kind: "ai-review", mode: "async", state: "error", description: "", review: { batches: 2, batch: 2, lines: 900, linesRead: 400, files: 3, skippedFiles: 0, verdict: "not_reviewed" } }] }));
+    runs.save(record({ id: "c", number: 12, title: "Upgrade Prisma", status: "error", stages: [{ id: "review", name: "Review", kind: "ai-review", mode: "async", state: "error", description: "", review: { batches: 2, batchesDone: 2, reviewing: [], lines: 900, linesRead: 400, files: 3, skippedFiles: 0, verdict: "not_reviewed" } }] }));
     runs.save(record({ id: "d", number: 13, repo: "acme/other", status: "cancelled" }));
 
     expect(runs.list({ status: ["failed"] }).map((r) => r.id)).toEqual(["b"]);
@@ -43,10 +43,37 @@ describe("run history filters", () => {
     runs.save(record({ status: "merged" }));
     runs.save(record({ status: "merged" }));
     runs.save(record({ status: "failed" }));
-    runs.save(record({ status: "error", stages: [{ id: "r", name: "R", kind: "ai-review", mode: "async", state: "error", description: "", review: { batches: 1, batch: 1, lines: 10, linesRead: 0, files: 1, skippedFiles: 0, verdict: "not_reviewed" } }] }));
+    runs.save(record({ status: "error", stages: [{ id: "r", name: "R", kind: "ai-review", mode: "async", state: "error", description: "", review: { batches: 1, batchesDone: 1, reviewing: [], lines: 10, linesRead: 0, files: 1, skippedFiles: 0, verdict: "not_reviewed" } }] }));
     runs.save(record({ status: "merged", startedAt: NOW - 48 * 3600_000 }));
     // Cancelled after its review ended not_reviewed: it counts as cancelled only.
-    runs.save(record({ status: "cancelled", stages: [{ id: "r", name: "R", kind: "ai-review", mode: "async", state: "error", description: "", review: { batches: 1, batch: 1, lines: 10, linesRead: 0, files: 1, skippedFiles: 0, verdict: "not_reviewed" } }] }));
+    runs.save(record({ status: "cancelled", stages: [{ id: "r", name: "R", kind: "ai-review", mode: "async", state: "error", description: "", review: { batches: 1, batchesDone: 1, reviewing: [], lines: 10, linesRead: 0, files: 1, skippedFiles: 0, verdict: "not_reviewed" } }] }));
     expect(runs.stats(NOW - 24 * 3600_000)).toEqual({ merged: 2, failed: 1, error: 1, not_reviewed: 1, cancelled: 1 });
+  });
+});
+
+describe("run logs", () => {
+  const colored = "\u001b[32m✓\u001b[39m \u001b[30m\u001b[45m integration \u001b[49m\u001b[39m tests/a.test.ts \u001b[2m(\u001b[22m\u001b[2m1 test\u001b[22m\u001b[2m)\u001b[22m\u001b[32m 9\u001b[2mms\u001b[22m\u001b[39m\n";
+  const plain = "✓  integration  tests/a.test.ts (1 test) 9ms\n";
+
+  it("are written, shown live and read without terminal colors, also when a sequence is split between chunks", () => {
+    const runs = store();
+    const live: string[] = [];
+    runs.on("log", (e: { text: string }) => live.push(e.text));
+    const cut = colored.indexOf("[45m") + 2;
+    runs.appendLog("r1", "checks", colored.slice(0, cut));
+    runs.appendLog("r1", "checks", colored.slice(cut));
+    runs.appendLog("r1", "checks", "\u001b]8;;https://example.com\u0007link\u001b]8;;\u0007 done\n");
+    expect(live.join("")).toBe(`${plain}link done\n`);
+    expect(readFileSync(runs.logFile("r1", "checks"), "utf8")).toBe(`${plain}link done\n`);
+    expect(runs.readLog("r1", "checks").text).toBe(`${plain}link done\n`);
+  });
+
+  it("written before (with colors) are read without them", () => {
+    const runs = store();
+    const file = runs.logFile("r2", "checks");
+    mkdirSync(path.dirname(file), { recursive: true });
+    appendFileSync(file, colored);
+    expect(runs.readLog("r2", "checks").text).toBe(plain);
+    expect(runs.readFullLog("r2", "checks")).toBe(plain);
   });
 });

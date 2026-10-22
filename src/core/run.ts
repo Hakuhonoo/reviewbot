@@ -16,6 +16,8 @@ export type RunOptions = {
   onOutput?: (chunk: string) => void;
   /** Kills the whole process group. */
   signal?: AbortSignal;
+  /** The pid of the started process, the leader of its own process group (not on Windows). */
+  onSpawn?: (pid: number) => void;
 };
 
 /**
@@ -37,18 +39,20 @@ export function run(command: string, args: readonly string[], options: RunOption
       // Another user than the bot: the code can't read the bot's environment from /proc.
       ...(options.uid !== undefined ? { uid: options.uid, gid: options.gid } : {}),
     });
+    if (child.pid) options.onSpawn?.(child.pid);
     let stdout = "";
     let stderr = "";
     let timedOut = false;
     let aborted = false;
     const keep = (current: string, chunk: string) => (current + chunk).slice(-200_000);
-    child.stdout.on("data", (d: Buffer) => {
-      const text = d.toString();
+    // A character split between two chunks stays whole.
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (text: string) => {
       stdout = options.keepAll ? stdout + text : keep(stdout, text);
       options.onOutput?.(text);
     });
-    child.stderr.on("data", (d: Buffer) => {
-      const text = d.toString();
+    child.stderr.on("data", (text: string) => {
       stderr = keep(stderr, text);
       options.onOutput?.(text);
     });

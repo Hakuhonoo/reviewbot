@@ -58,8 +58,8 @@ describe("AI provider folders", () => {
     const dir = tmp();
     folder(dir, "late", { order: 30, starter: { id: "late", name: "Late", model: "l" } });
     folder(dir, "plain", { order: 1 });
-    folder(dir, "early", { order: 5, starter: { id: "early", name: "Early", model: "e" } });
-    expect(starterProviders(await discoverProviders(dir))).toEqual([{ id: "early", name: "Early", kind: "early", model: "e", baseUrl: "", maxOutputTokens: 8192 }]);
+    folder(dir, "early", { order: 5, starter: { id: "early", name: "Early", model: "e", reasoning: "high" } });
+    expect(starterProviders(await discoverProviders(dir))).toEqual([{ id: "early", name: "Early", kind: "early", model: "e", baseUrl: "", maxOutputTokens: 8192, reasoning: "high" }]);
     expect(starterProviders([])).toEqual([]);
   });
 

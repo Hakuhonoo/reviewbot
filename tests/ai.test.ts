@@ -5,12 +5,13 @@ import { describe, expect, it } from "vitest";
 import { Admin } from "../src/admin.js";
 import { Updater } from "../src/updater/channel.js";
 import { KeyStore } from "../src/ai/keys.js";
-import { extractJson, type Fetch } from "../src/ai/provider.js";
+import { RateLimited, extractJson, retryAfterMs, type Fetch } from "../src/ai/provider.js";
 import { aiProviderSchema, parseConfig, settingsSchema, type AiProvider } from "../src/config/schema.js";
 import { ConfigStore } from "../src/config/store.js";
 import type { Bot } from "../src/core/bot.js";
 import { RunStore } from "../src/core/runs.js";
 import { loadEnv } from "../src/env.js";
+import { complete } from "../src/ai/registry.js";
 import { TEST_API } from "./setup.js";
 import { apiReviewBatch, guidance } from "../src/stages/review/api-review.js";
 import { readTreeFile, treeEntryExists } from "../src/stages/review/tree-file.js";
@@ -23,13 +24,13 @@ const tmp = () => mkdtempSync(path.join(os.tmpdir(), "reviewbot-ai-"));
 const provider = (patch: Partial<AiProvider> = {}): AiProvider => aiProviderSchema.parse({ id: "gpt", name: "Test API", kind: "test-api", model: "gpt-test", ...patch });
 
 /** A fake HTTP API: records the requests, answers with `answer(request)`. */
-function fakeApi(answer: (req: { url: string; headers: Record<string, string>; body: Record<string, unknown> }) => { status?: number; json: unknown }) {
+function fakeApi(answer: (req: { url: string; headers: Record<string, string>; body: Record<string, unknown> }) => { status?: number; json: unknown; headers?: Record<string, string> }) {
   const requests: { url: string; headers: Record<string, string>; body: Record<string, unknown> }[] = [];
   const fetchImpl: Fetch = async (url, init) => {
     const req = { url, headers: init.headers, body: JSON.parse(init.body) as Record<string, unknown> };
     requests.push(req);
-    const { status = 200, json } = answer(req);
-    return { ok: status < 400, status, text: async () => JSON.stringify(json) };
+    const { status = 200, json, headers = {} } = answer(req);
+    return { ok: status < 400, status, text: async () => JSON.stringify(json), headers: { get: (name: string) => headers[name.toLowerCase()] ?? null } };
   };
   return { fetchImpl, requests };
 }
@@ -60,7 +61,7 @@ function context(dir: string, logs: string[] = []): StageContext {
     env: { ...loadEnv({}), dataDir: dir, workDir: dir, dropPrivileges: false },
     repo: { repo: "acme/app", baseBranch: "main" },
     settings: settingsSchema.parse({}),
-    job: { repo: "acme/app", number: 7, sha: "head", baseSha: "base", mergeSha: "merge" },
+    job: { repo: "acme/app", number: 7, sha: "head", baseSha: "base", mergeSha: "merge", slot: 0 },
     tree: dir,
     signal: new AbortController().signal,
     log: (t: string) => logs.push(t),
@@ -119,6 +120,32 @@ describe("stored API keys", () => {
     admin.updateRepo("acme/app", { stages: [] });
     admin.deleteAiProvider("gpt");
     expect(keys.info("gpt").set).toBe(false);
+  });
+
+  it("a provider's reasoning level is one its kind takes, and the API gets it", async () => {
+    const dir = tmp();
+    const config = new ConfigStore(path.join(dir, "config.json"));
+    const keys = new KeyStore(path.join(dir, "ai-keys.json"));
+    const admin = new Admin(config, {} as Bot, new RunStore(path.join(dir, "runs"), path.join(dir, "logs")), keys, new Updater(path.join(dir, "updater"), config));
+    const gpt = { id: "gpt", name: "Test API", kind: "test-api", model: "gpt-test" };
+    expect(admin.upsertAiProvider(gpt).providers.find((p) => p.id === "gpt")).toMatchObject({ reasoning: "" });
+    expect(admin.upsertAiProvider({ ...gpt, reasoning: "high" }).providers.find((p) => p.id === "gpt")).toMatchObject({ reasoning: "high" });
+    expect(() => admin.upsertAiProvider({ ...gpt, reasoning: "max" })).toThrow(/takes the reasoning levels low, high/);
+    expect(() => admin.upsertAiProvider({ ...gpt, reasoning: "huge" })).toThrow();
+    expect(() => admin.upsertAiProvider({ id: "local", name: "Local", kind: "test-local", model: "m", baseUrl: "http://localhost:1/v1", reasoning: "low" })).toThrow(/has no reasoning level/);
+    expect(config.get().settings.aiProviders.find((p) => p.id === "gpt")?.reasoning).toBe("high");
+    expect(admin.listAiProviders().kinds.find((k) => k.kind === "test-api")?.reasoning).toEqual(["low", "high"]);
+
+    const bodies: Record<string, unknown>[] = [];
+    const fetchImpl: Fetch = async (_url, init) => {
+      bodies.push(JSON.parse(init.body) as Record<string, unknown>);
+      return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: "{}" }, finish_reason: "stop" }] }) };
+    };
+    const provider = config.get().settings.aiProviders.find((p) => p.id === "gpt")!;
+    await complete({ provider, key: "k", model: "gpt-test", system: "s", user: "u" }, fetchImpl);
+    await complete({ provider: { ...provider, reasoning: "" }, key: "k", model: "gpt-test", system: "s", user: "u" }, fetchImpl);
+    expect(bodies[0].reasoning_effort).toBe("high");
+    expect(bodies[1].reasoning_effort).toBeUndefined();
   });
 
   it("a stored key never follows a provider to another kind or address", () => {
@@ -203,7 +230,7 @@ describe("files of the pull request tree read by the bot", () => {
 });
 
 describe("review by an API model", () => {
-  const verdict = { verdict: "approve", blocking_issues: 0, summary: "Fine.", comments: [{ path: "src/a.ts", line: 2, body: "nit" }] };
+  const verdict = { verdict: "approve", summary: "Fine.", comments: [{ path: "src/a.ts", line: 2, severity: "notice", body: "nit" }] };
 
   const diff = (n: number) => ["diff --git a/src/a.ts b/src/a.ts", "@@ -0,0 +1,200 @@", ...Array.from({ length: n }, (_, i) => `+const v${i} = ${i};`)];
   const run = (dir: string, batch: ReturnType<typeof batchFile>, fetchImpl: Fetch, instructions = "") =>
@@ -271,6 +298,48 @@ describe("review by an API model", () => {
     expect(result.review.verdict).toBe("not_reviewed");
     expect(logs.join("")).toContain("HTTP 401");
     expect(logs.join("") + result.review.summary).not.toContain("sk-secret-key");
+  });
+
+  it("an API that asks to slow down (429, 503, 529) is waited out without using up an attempt", async () => {
+    const dir = tmp();
+    const batch = batchFile(dir, diff(10));
+    const logs: string[] = [];
+    let calls = 0;
+    // Batches run in parallel: a rate limit is waited out, Retry-After first.
+    const busy = fakeApi((req) => {
+      calls += 1;
+      if (calls === 1) return { status: 429, json: { error: "rate limit" }, headers: { "retry-after": "0" } };
+      if (calls === 2) return { status: 529, json: { error: "overloaded" } };
+      return openAiAnswer({ ...verdict, checkpoints: seen(req.body).tokens });
+    });
+    const waits = { first: 1, max: 5 };
+    const result = await apiReviewBatch(context(dir, logs), { provider: provider(), key: "k", model: "m", instructions: "", timeoutMinutes: 1, batch, batches: 1, rateLimitWaits: waits }, busy.fetchImpl);
+    expect(result.fullyRead).toBe(true);
+    expect(calls).toBe(3);
+    expect(logs.join("")).toMatch(/batch 1: Test API answered HTTP 429.*waiting 0s before sending it again/);
+    expect(logs.join("")).not.toContain("attempt 2");
+
+    // An API that keeps refusing ends the attempt after RATE_LIMIT_WAITS waits; the batch is not reviewed.
+    const refusing = fakeApi(() => ({ status: 429, json: { error: "rate limit" } }));
+    const refused = await apiReviewBatch(context(dir), { provider: provider(), key: "k", model: "m", instructions: "", timeoutMinutes: 1, batch, batches: 1, rateLimitWaits: waits }, refusing.fetchImpl);
+    expect(refused).toMatchObject({ fullyRead: false, review: { verdict: "not_reviewed" } });
+    expect(refusing.requests).toHaveLength(2 * 7);
+
+    // Any other failure is not waited out.
+    const broken = fakeApi(() => ({ status: 500, json: { error: "boom" } }));
+    await apiReviewBatch(context(dir), { provider: provider(), key: "k", model: "m", instructions: "", timeoutMinutes: 1, batch, batches: 1, rateLimitWaits: waits }, broken.fetchImpl);
+    expect(broken.requests).toHaveLength(2);
+  });
+
+  it("reads Retry-After as seconds or a date", async () => {
+    expect(retryAfterMs("12")).toBe(12_000);
+    expect(retryAfterMs("Wed, 21 Oct 2026 07:00:30 GMT", Date.parse("Wed, 21 Oct 2026 07:00:00 GMT"))).toBe(30_000);
+    expect(retryAfterMs("soon")).toBeUndefined();
+    expect(retryAfterMs(null)).toBeUndefined();
+    const fetchImpl: Fetch = async () => ({ ok: false, status: 503, text: async () => "busy", headers: { get: () => "3" } });
+    const error = await complete({ provider: provider(), key: "k", model: "m", system: "s", user: "u" }, fetchImpl).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(RateLimited);
+    expect((error as RateLimited).retryAfterMs).toBe(3000);
   });
 
   it("a hosted provider without a stored key does not run: an error, never a merge", async () => {

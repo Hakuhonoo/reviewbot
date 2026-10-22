@@ -16,4 +16,18 @@ describe("Anthropic provider module", () => {
     expect(requests[0].headers["x-api-key"]).toBe("sk-ant");
     expect(answer.complete).toBe(false);
   });
+
+  it("the reasoning level is the effort; no temperature, which current models reject", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const fetchImpl: Fetch = async (_url, init) => {
+      bodies.push(JSON.parse(init.body) as Record<string, unknown>);
+      return { ok: true, status: 200, text: async () => JSON.stringify({ content: [{ type: "text", text: "{}" }], stop_reason: "end_turn" }) };
+    };
+    const provider = aiProviderSchema.parse({ id: "anthropic", name: "Anthropic", kind: "anthropic", model: "claude-x", reasoning: "xhigh" });
+    await complete({ provider, key: "k", model: "claude-x", system: "s", user: "u" }, fetchImpl);
+    await complete({ provider: { ...provider, reasoning: "" }, key: "k", model: "claude-x", system: "s", user: "u" }, fetchImpl);
+    expect(bodies[0]).toMatchObject({ output_config: { effort: "xhigh" } });
+    expect(bodies[0].temperature).toBeUndefined();
+    expect(bodies[1].output_config).toBeUndefined();
+  });
 });

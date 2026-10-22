@@ -2,8 +2,10 @@
 #   docker compose up -d
 # Secrets live in ./reviewbot.env (git-ignored, see reviewbot.env.example), never in the image.
 # State lives in named volumes and survives updates: reviewbot-data (config, password hash, MCP
-# token hashes, run history, logs), reviewbot-work (clones, caches; disposable), reviewbot-testdb,
-# reviewbot-updater (the files ReviewBot and the updater exchange: settings, requests, status, log).
+# token hashes, run history, logs), reviewbot-work (clones, caches; disposable), reviewbot-updater
+# (the files ReviewBot and the updater exchange: settings, requests, status, log).
+# Database servers for the checks (Settings → Databases) are not listed here: the updater starts one
+# when a run first needs it (reviewbot-postgresql, data in memory) and stops it when idle.
 name: reviewbot
 
 services:
@@ -21,32 +23,11 @@ services:
       - reviewbot-data:/data
       - reviewbot-work:/work
       - reviewbot-updater:/updater
-    depends_on:
-      testdb:
-        condition: service_healthy
     networks:
       - reviewbot
     # Leaves room for the developer's own stack while a check runs.
     cpus: "4"
     mem_limit: 10g
-
-  # A Postgres for the stages of client repositories (test data only, never published on the host).
-  testdb:
-    image: postgres:16-alpine
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: reviewbot
-      POSTGRES_PASSWORD: reviewbot
-      POSTGRES_DB: reviewbot
-    volumes:
-      - reviewbot-testdb:/var/lib/postgresql/data
-    networks:
-      - reviewbot
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U reviewbot -d reviewbot"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
 
   # Self-update: the same image, running `reviewbot updater`. It pulls the image every few minutes
   # and, when it changed, replaces the reviewbot container with a copy on the new image once it is
@@ -75,7 +56,6 @@ services:
 volumes:
   reviewbot-data:
   reviewbot-work:
-  reviewbot-testdb:
   reviewbot-registry-auth:
   reviewbot-updater:
 

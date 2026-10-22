@@ -1,7 +1,7 @@
 /**
  * The admin UI with example data, for screenshots and for trying the UI: `npm run demo`, then
  * http://localhost:8490 (password `admin`). Nothing reaches GitHub or an AI provider: the bot is a
- * stand-in that reports one running check and a short queue, and the history is made up.
+ * stand-in that reports three running checks and a short queue, and the history is made up.
  *
  * REVIEWBOT_DEMO_DIR keeps the data between starts; by default it is a fresh temporary folder.
  */
@@ -14,6 +14,7 @@ import { KeyStore } from "../src/ai/keys.js";
 import { DEFAULT_AI_PROVIDERS, DEFAULT_REVIEW_INSTRUCTIONS } from "../src/config/schema.js";
 import { ConfigStore } from "../src/config/store.js";
 import type { Bot } from "../src/core/bot.js";
+import type { DatabaseServers } from "../src/core/databases.js";
 import type { RunRecord, StageRun } from "../src/core/runs.js";
 import { RunStore } from "../src/core/runs.js";
 import { loadEnv, paths } from "../src/env.js";
@@ -57,11 +58,17 @@ config.replace({
   repos: [
     {
       repo: "acme/storefront",
-      env: { DATABASE_URL: "postgresql://reviewbot:reviewbot@testdb:5432/storefront_${REVIEWBOT_STAGE}" },
+      env: { PORT: "${REVIEWBOT_PORT}", APP_URL: "http://localhost:${REVIEWBOT_PORT}" },
+      // Databases per run, made and dropped by ReviewBot; the stages only see their variables.
+      databases: [
+        { id: "main", kind: "postgresql" as const, env: ["DATABASE_URL", "DIRECT_URL"] },
+        { id: "analytics", kind: "postgresql" as const, env: ["ANALYTICS_DATABASE_URL"] },
+      ],
       stages: [
         command("checks", "async", [["Install", "npm ci"], ["Lint", "npm run lint"], ["Typecheck", "npm run typecheck"], ["Unit tests", "npm test"]], "Checks"),
         review(),
-        command("e2e", "sync", [["Install browsers", "npx playwright install chromium"], ["End-to-end", "npm run test:e2e"]], "End-to-end"),
+        // End-to-end reseeds its database: it takes one of its own, so a rerun never meets the unit tests' data.
+        { ...command("e2e", "sync", [["Install browsers", "npx playwright install chromium"], ["End-to-end", "npm run test:e2e"]], "End-to-end"), databases: { main: "own" as const } },
       ],
     },
     {
@@ -78,7 +85,7 @@ keys.set("openai", "sk-demo-not-a-real-key-0000");
 
 const runs = new RunStore(p.runs, p.logs);
 const people = ["mira.k", "tomas-dev", "ana-ops", "jlee", "priya.s"];
-const verdict = (blocking: number, comments: number) => ({ batches: 2, batch: 2, lines: 1840, linesRead: 1840, files: 14, skippedFiles: 1, verdict: blocking ? "request_changes" : "approve", blocking, comments, posted: true });
+const verdict = (blocking: number, comments: number) => ({ batches: 2, batchesDone: 2, reviewing: [], lines: 1840, linesRead: 1840, files: 14, skippedFiles: 1, verdict: blocking ? "request_changes" : "approve", blocking, comments, posted: true });
 /** Steps of a command stage: passed up to `failAt`, which failed, then skipped; all skipped for a stage that did not run. */
 const steps = (names: string[], failAt = -1, ran = true) =>
   names.map((name, i) => ({ name, state: (!ran ? "skipped" : failAt === i ? "failure" : failAt >= 0 && i > failAt ? "skipped" : "success") as StageRun["state"] }));
@@ -171,9 +178,15 @@ const running: RunRecord = {
   mergeSha: sha("merge-live"),
   status: "running",
   outcome: "",
+  databases: { names: ["rb_acme_storefront_pr485_main", "rb_acme_storefront_pr485_analytics"], state: "success", description: "Ready", startedAt: now - 4 * MIN, finishedAt: now - 4 * MIN + 9_000 },
   stages: [
-    stage("checks", "Checks", "command", "async", "running", "Unit tests", { startedAt: now - 4 * MIN, steps: [{ name: "Install", state: "success" }, { name: "Lint", state: "success" }, { name: "Typecheck", state: "success" }, { name: "Unit tests", state: "running" }] }),
-    stage("review", "AI review", "ai-review", "async", "running", "Reviewing batch 2/3", { startedAt: now - 4 * MIN, review: { batches: 3, batch: 2, lines: 2310, linesRead: 1480, files: 21, skippedFiles: 2 } }),
+    stage("checks", "Checks", "command", "async", "running", "Unit tests", { startedAt: now - 3 * MIN, steps: [{ name: "Install", state: "success" }, { name: "Lint", state: "success" }, { name: "Typecheck", state: "success" }, { name: "Unit tests", state: "running" }] }),
+    // An incremental retry: the 3 batches that failed last time ran first, the other 7 run with the checks.
+    stage("review", "AI review", "ai-review", "async", "running", "Claude is reviewing batches 6, 7 of 10", {
+      firstPart: { startedAt: now - 4 * MIN + 9_000, finishedAt: now - 3 * MIN, batches: 3 },
+      startedAt: now - 3 * MIN,
+      review: { batches: 10, batchesDone: 5, earlier: 3, reviewing: [6, 7], lines: 7700, linesRead: 3900, files: 64, skippedFiles: 2 },
+    }),
     stage("e2e", "End-to-end", "command", "sync", "pending", "Waiting for checks and AI review"),
   ],
 };
@@ -190,17 +203,63 @@ setInterval(() => {
   tick++;
 }, 2000).unref();
 
+// Two more checks at the same time (maxParallelRuns): another repository and another pull request.
+const alsoRunning: RunRecord[] = [
+  {
+    id: "demo-live-acme-payments-api-220",
+    repo: "acme/payments-api",
+    number: 220,
+    sha: sha("live220"),
+    title: "Payouts: batch transfers per currency",
+    author: "ana-ops",
+    reason: "webhook",
+    queuedAt: now - 3 * MIN,
+    startedAt: now - 2 * MIN,
+    baseSha: sha("base-pay"),
+    mergeSha: sha("merge-pay"),
+    status: "running",
+    outcome: "",
+    stages: [
+      stage("tests", "Tests", "command", "sync", "running", "Unit tests", { startedAt: now - 2 * MIN, steps: [{ name: "Install", state: "success" }, { name: "Unit tests", state: "running" }] }),
+      stage("review", "AI review", "ai-review", "sync", "pending", "Waiting for tests"),
+    ],
+  },
+  {
+    id: "demo-live-acme-storefront-487",
+    repo: "acme/storefront",
+    number: 487,
+    sha: sha("live487"),
+    title: "Header: sticky on mobile",
+    author: "jlee",
+    reason: "webhook",
+    queuedAt: now - 1 * MIN,
+    startedAt: now - 40_000,
+    status: "running",
+    outcome: "",
+    stages: [
+      stage("checks", "Checks", "command", "async", "running", "Install", { startedAt: now - 30_000, steps: [{ name: "Install", state: "running" }, { name: "Lint", state: "pending" }] }),
+      stage("review", "AI review", "ai-review", "async", "running", "Reviewing batch 1/1", { startedAt: now - 30_000, review: { batches: 1, batchesDone: 0, reviewing: [1], lines: 180, linesRead: 40, files: 3, skippedFiles: 0 } }),
+      stage("e2e", "End-to-end", "command", "sync", "pending", "Waiting for checks and AI review"),
+    ],
+  },
+];
+for (const r of alsoRunning) runs.save(r);
+setInterval(() => runs.appendLog(alsoRunning[0].id, "tests", ` ✓ src/payouts/batch.test.ts (${3 + (tick % 5)} tests)
+`), 2000).unref();
+
 // ---------- the bot and the updater ----------
 
 const waiting = [
   { repo: "acme/payments-api", number: 221, sha: sha("w221"), reason: "webhook", title: "Partial refunds for split payments", author: "ana-ops" },
   { repo: "acme/storefront", number: 486, sha: sha("w486"), reason: "webhook", title: "Wishlist: share by link", author: "jlee" },
+  { repo: "acme/docs-site", number: 62, sha: sha("w62"), reason: "webhook", title: "Changelog for 3.2", author: "mk" },
 ];
 const bot = Object.assign(new EventEmitter(), {
   status: () => ({
     version: env.version,
     paused: config.get().settings.paused,
-    running: { repo: running.repo, number: running.number, sha: running.sha, reason: running.reason, runId: running.id, title: running.title, author: running.author },
+    maxParallelRuns: config.get().settings.maxParallelRuns,
+    running: [running, ...alsoRunning].slice(0, config.get().settings.maxParallelRuns).map((r) => ({ repo: r.repo, number: r.number, sha: r.sha, reason: r.reason, queuedAt: r.queuedAt, runId: r.id, title: r.title, author: r.author })),
     waiting,
     forwarders: config.get().repos.map((r) => ({ repo: r.repo, up: true, since: now - 3 * HOUR })),
   }),
@@ -209,6 +268,9 @@ const bot = Object.assign(new EventEmitter(), {
   offer: () => false,
   shutdown: async () => undefined,
 }) as unknown as Bot;
+
+// As the real bot: a settings change (paused, maxParallelRuns) reaches the open pages at once.
+config.on("change", () => bot.emit("queue"));
 
 const updater = new Updater(env.updaterDir, config);
 updater.start(false);
@@ -242,7 +304,27 @@ setInterval(beat, 5000).unref();
 
 // ---------- the web server ----------
 
-const admin = new Admin(config, bot, runs, keys, updater);
+// A stand-in for the database servers: PostgreSQL runs with this run's databases on it.
+const databases = Object.assign(new EventEmitter(), {
+  views: () => [
+    { kind: "postgresql", label: "PostgreSQL", version: "16", state: "running", step: "", error: "", imageSize: 92_000_000, databases: running.databases!.names, ...config.get().settings.databases.postgresql },
+  ],
+  stopNow: () => {
+    throw new Error("Demo: PostgreSQL is in use by the running check");
+  },
+}) as unknown as DatabaseServers;
+const admin = new Admin(config, bot, runs, keys, updater, databases, async (_repo, _ref, file) =>
+  ({
+    "prisma/schema.prisma": `datasource db {
+  provider = "postgresql"
+  url = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}`,
+    ".env.example": `DATABASE_URL=postgresql://localhost/shop
+ANALYTICS_DATABASE_URL=postgresql://localhost/analytics
+REDIS_URL=redis://localhost:6379`,
+  })[file] ?? null
+);
 const passwords = new PasswordStore(p.password);
 startWebServer({ env, admin, passwords, sessions: new Sessions(passwords), limiter: new LoginLimiter(), tokens: new TokenStore(p.tokens) });
 console.log(`ReviewBot demo on http://localhost:${port} (password admin), data in ${dir}`);

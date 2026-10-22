@@ -6,6 +6,20 @@ import { parseConfig, type Config, type RepoConfig } from "./schema.js";
  * The configuration file in the data volume. Every change is validated as a whole before it is
  * written; listeners (forwarders, UI) hear about it through the "change" event.
  */
+/**
+ * A configuration saved before parallel runs existed keeps checking one pull request at a time: its
+ * repository env was written for that (one database name, fixed ports), and the self-updater
+ * upgrades without anyone looking. New configurations get the default (5). Returns the raw config
+ * with `maxParallelRuns: 1`, or null when it already has the field.
+ */
+export function withSerialRuns(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object") return null;
+  const config = raw as { settings?: unknown };
+  const settings = config.settings && typeof config.settings === "object" ? (config.settings as Record<string, unknown>) : {};
+  if ("maxParallelRuns" in settings) return null;
+  return { ...config, settings: { ...settings, maxParallelRuns: 1 } };
+}
+
 export class ConfigStore extends EventEmitter {
   private config: Config;
 
@@ -14,8 +28,9 @@ export class ConfigStore extends EventEmitter {
     // The bot plus one listener per open admin tab.
     this.setMaxListeners(100);
     const raw = readJson<unknown>(file);
-    this.config = parseConfig(raw ?? {});
-    if (!raw) this.save();
+    const old = raw ? withSerialRuns(raw) : null;
+    this.config = parseConfig(old ?? raw ?? {});
+    if (!raw || old) this.save();
   }
 
   get(): Config {

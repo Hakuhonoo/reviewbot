@@ -1,9 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { buildTestMerge, mergeOnBase, repoDir } from "../src/core/git.js";
+import { addWorktree, buildTestMerge, mergeOnBase, removeWorktree, repoDir, withRepoLock } from "../src/core/git.js";
 import { loadEnv } from "../src/env.js";
 
 const git = (cwd: string, ...args: string[]) =>
@@ -89,5 +89,41 @@ describe("test merge built on the current base", () => {
     const newer = commit(t.work, t.head, { "feature.txt": "newer\n" }, "newer push");
     git(t.work, "push", "-q", "--force", t.origin, `${newer}:refs/pull/1/head`);
     expect(await buildTestMerge(t.env, "acme/app", "main", 1, t.head)).toEqual({ kind: "stale" });
+  });
+});
+
+describe("git on one clone", () => {
+  it("runs one operation at a time per clone, in order, and a failure does not block the next", async () => {
+    const events: string[] = [];
+    const slow = (name: string, ms: number, fail = false) => async () => {
+      events.push(`${name}+`);
+      await new Promise((r) => setTimeout(r, ms));
+      events.push(`${name}-`);
+      if (fail) throw new Error(name);
+      return name;
+    };
+    const results = await Promise.allSettled([withRepoLock("/a", slow("a1", 20, true)), withRepoLock("/a", slow("a2", 1)), withRepoLock("/b", slow("b1", 5))]);
+    expect(results.map((r) => r.status)).toEqual(["rejected", "fulfilled", "fulfilled"]);
+    // Another clone runs alongside; the same clone waits.
+    expect(events.indexOf("b1+")).toBeLessThan(events.indexOf("a1-"));
+    expect(events.indexOf("a2+")).toBeGreaterThan(events.indexOf("a1-"));
+  });
+
+  it("builds test merges and worktrees of two pull requests at the same time", async () => {
+    const { work, origin, env, base } = setup();
+    const head2 = commit(work, base, { "other.txt": "two\n" }, "second");
+    git(work, "push", "-q", origin, `${head2}:refs/pull/2/head`);
+    const head1 = git(origin, "rev-parse", "refs/pull/1/head");
+    const [m1, m2] = await Promise.all([buildTestMerge(env, "acme/app", "main", 1, head1), buildTestMerge(env, "acme/app", "main", 2, head2)]);
+    expect(m1.kind).toBe("merge");
+    expect(m2.kind).toBe("merge");
+    const trees = await Promise.all([
+      addWorktree(env, "acme/app", "t1", (m1 as { mergeSha: string }).mergeSha),
+      addWorktree(env, "acme/app", "t2", (m2 as { mergeSha: string }).mergeSha),
+    ]);
+    expect(existsSync(path.join(trees[0], "feature.txt"))).toBe(true);
+    expect(existsSync(path.join(trees[1], "other.txt"))).toBe(true);
+    await Promise.all(trees.map((t) => removeWorktree(env, "acme/app", t)));
+    expect(trees.some((t) => existsSync(t))).toBe(false);
   });
 });

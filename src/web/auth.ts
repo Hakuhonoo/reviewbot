@@ -1,6 +1,6 @@
 import { createHash, randomBytes, scrypt as scryptCb, timingSafeEqual, type ScryptOptions } from "node:crypto";
 import { existsSync, rmSync, statSync } from "node:fs";
-import { readJson, writeFileAtomic } from "../util.js";
+import { errorMessage, log, readJson, writeFileAtomic } from "../util.js";
 
 const scrypt = (password: string, salt: Buffer, keylen: number, options: ScryptOptions) =>
   new Promise<Buffer>((resolve, reject) => scryptCb(password, salt, keylen, options, (err, key) => (err ? reject(err) : resolve(key))));
@@ -62,35 +62,59 @@ type Session = { created: number; lastSeen: number; passwordVersion: string };
 
 const SESSION_IDLE_MS = 12 * 60 * 60_000;
 const SESSION_MAX_MS = 7 * 24 * 60 * 60_000;
+/** How often a session's last use is written down; the idle limit is hours, so this is close enough. */
+const SAVE_SEEN_MS = 60_000;
+/** Sessions kept at most; the least recently used one goes first. */
+const MAX_SESSIONS = 100;
 
-/** Server-side sessions (in memory: a restart logs everyone out). The cookie holds only a random id. */
+const sessionKey = (id: string) => createHash("sha256").update(id).digest("hex");
+
+/**
+ * Server-side sessions. The cookie holds only a random id; with a file (`/data/sessions.json`, 0600)
+ * they outlive a restart (an update), and the file keeps only a SHA-256 of each id, so reading it
+ * does not give a usable cookie. Without a file they live in memory only.
+ */
 export class Sessions {
+  /** By the SHA-256 of the id. */
   private readonly sessions = new Map<string, Session>();
+  private savedAt = 0;
 
-  constructor(private readonly passwords: PasswordStore) {}
+  constructor(
+    private readonly passwords: PasswordStore,
+    private readonly file?: string,
+    private readonly now: () => number = Date.now
+  ) {
+    if (file) this.load(file);
+  }
 
   create(): string {
     const id = randomBytes(32).toString("base64url");
-    const now = Date.now();
-    this.sessions.set(id, { created: now, lastSeen: now, passwordVersion: this.passwords.version() });
+    const now = this.now();
+    this.sessions.set(sessionKey(id), { created: now, lastSeen: now, passwordVersion: this.passwords.version() });
+    const oldest = [...this.sessions.entries()].sort((a, b) => a[1].lastSeen - b[1].lastSeen);
+    for (const [key] of oldest.slice(0, Math.max(0, this.sessions.size - MAX_SESSIONS))) this.sessions.delete(key);
+    this.save();
     return id;
   }
 
   valid(id: string | undefined): boolean {
     if (!id) return false;
-    const session = this.sessions.get(id);
+    const key = sessionKey(id);
+    const session = this.sessions.get(key);
     if (!session) return false;
-    const now = Date.now();
-    if (now - session.lastSeen > SESSION_IDLE_MS || now - session.created > SESSION_MAX_MS || session.passwordVersion !== this.passwords.version()) {
-      this.sessions.delete(id);
+    const now = this.now();
+    if (!this.alive(session, now)) {
+      this.sessions.delete(key);
+      this.save();
       return false;
     }
     session.lastSeen = now;
+    if (now - this.savedAt >= SAVE_SEEN_MS) this.save();
     return true;
   }
 
   destroy(id: string | undefined): void {
-    if (id) this.sessions.delete(id);
+    if (id && this.sessions.delete(sessionKey(id))) this.save();
   }
 
   /** After a password change: every other session ends, this one continues. */
@@ -98,6 +122,41 @@ export class Sessions {
     this.sessions.clear();
     void id;
     return this.create();
+  }
+
+  private alive(session: Session, now: number): boolean {
+    return now - session.lastSeen <= SESSION_IDLE_MS && now - session.created <= SESSION_MAX_MS && session.passwordVersion === this.passwords.version();
+  }
+
+  /** Takes the sessions still alive; a missing or broken file means none. */
+  private load(file: string) {
+    let stored: unknown;
+    try {
+      stored = readJson<unknown>(file);
+    } catch {
+      return;
+    }
+    const entries = stored && typeof stored === "object" && Array.isArray((stored as { sessions?: unknown }).sessions) ? (stored as { sessions: unknown[] }).sessions : [];
+    const now = this.now();
+    for (const entry of entries.slice(-MAX_SESSIONS)) {
+      const e = entry as Partial<Session & { key: string }>;
+      if (typeof e?.key !== "string" || !/^[a-f0-9]{64}$/.test(e.key)) continue;
+      if (typeof e.created !== "number" || typeof e.lastSeen !== "number" || typeof e.passwordVersion !== "string") continue;
+      const session = { created: e.created, lastSeen: e.lastSeen, passwordVersion: e.passwordVersion };
+      if (this.alive(session, now)) this.sessions.set(e.key, session);
+    }
+  }
+
+  private save() {
+    this.savedAt = this.now();
+    if (!this.file) return;
+    const sessions = [...this.sessions.entries()].map(([key, s]) => ({ key, ...s }));
+    try {
+      writeFileAtomic(this.file, `${JSON.stringify({ sessions })}\n`, 0o600);
+    } catch (error) {
+      // The sessions still work; only a restart would end them.
+      log(`could not save the sessions: ${errorMessage(error)}`);
+    }
   }
 }
 

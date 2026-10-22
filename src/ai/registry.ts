@@ -64,7 +64,7 @@ export function providerModule(kind: string): AiProviderModule | undefined {
 /** The configured providers of a fresh installation: the first installed provider that offers itself. */
 export function starterProviders(modules: readonly AiProviderModule[] = PROVIDERS): AiProvider[] {
   const first = modules.find((p) => p.starter);
-  return first?.starter ? [{ ...first.starter, kind: first.kind, baseUrl: "", maxOutputTokens: 8192 }] : [];
+  return first?.starter ? [{ ...first.starter, kind: first.kind, baseUrl: "", maxOutputTokens: 8192, reasoning: first.starter.reasoning ?? "" }] : [];
 }
 
 /** Secret env vars of the installed providers (redacted from everything ReviewBot posts). */
@@ -83,6 +83,7 @@ export function providerKinds() {
     needsKey: p.needsKey,
     keyHint: p.keyHint,
     maxOutputTokens: p.maxOutputTokens,
+    reasoning: p.reasoning ?? [],
     ownTools: !!p.tools,
   }));
 }

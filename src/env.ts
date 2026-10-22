@@ -2,7 +2,7 @@ import path from "node:path";
 import { providerSecretEnv } from "./ai/registry.js";
 
 /**
- * Process-level settings from the container environment. Secrets (GitHub token, webhook secret,
+ * Process-level settings from the container environment. Secrets (GitHub token,
  * the credentials an AI provider module reads) come only from here, never from the config file, and
  * never reach pull request code.
  */
@@ -23,10 +23,11 @@ export type Env = {
   reviewerUid: number;
   reviewerGid: number;
   reviewerHome: string;
-  webhookSecret: string;
   version: string;
   /** Run as root and switch users for child processes (in the container). Off for local dev. */
   dropPrivileges: boolean;
+  /** A PostgreSQL server of your own (an admin URL): then the updater starts none (see src/core/databases.ts). */
+  postgresqlUrl: string;
 };
 
 export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
@@ -50,17 +51,22 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
     reviewerUid: num("REVIEWBOT_REVIEWER_UID", 1501),
     reviewerGid: num("REVIEWBOT_REVIEWER_GID", 1501),
     reviewerHome: source.REVIEWBOT_REVIEWER_HOME || "/home/reviewer",
-    webhookSecret: source.REVIEWBOT_WEBHOOK_SECRET || "",
     version: source.REVIEWBOT_VERSION || "dev",
     dropPrivileges: source.REVIEWBOT_DROP_PRIVILEGES !== "0" && typeof process.getuid === "function" && process.getuid() === 0,
+    postgresqlUrl: source.REVIEWBOT_POSTGRESQL_URL || "",
   };
 }
 
 /** Secret values that must never appear in anything ReviewBot posts or shows. */
 export function secretValues(source: NodeJS.ProcessEnv = process.env): string[] {
-  return ["GH_TOKEN", "GITHUB_TOKEN", "REVIEWBOT_WEBHOOK_SECRET", ...providerSecretEnv()]
-    .map((name) => source[name])
-    .filter((v): v is string => !!v && v.length >= 8);
+  const values = ["GH_TOKEN", "GITHUB_TOKEN", "REVIEWBOT_WEBHOOK_SECRET", "REVIEWBOT_POSTGRESQL_URL", ...providerSecretEnv()].map((name) => source[name]);
+  // An admin URL of your own server: its password alone is a secret too (it shows up without the URL).
+  try {
+    if (source.REVIEWBOT_POSTGRESQL_URL) values.push(decodeURIComponent(new URL(source.REVIEWBOT_POSTGRESQL_URL).password));
+  } catch {
+    // Not a URL: the whole value is redacted above.
+  }
+  return values.filter((v): v is string => !!v && v.length >= 8);
 }
 
 /** Replaces every secret value in `text`. */
@@ -74,7 +80,12 @@ export const paths = (env: Env) => ({
   config: path.join(env.dataDir, "config.json"),
   password: path.join(env.dataDir, "admin-password.json"),
   tokens: path.join(env.dataDir, "mcp-tokens.json"),
+  sessions: path.join(env.dataDir, "sessions.json"),
   aiKeys: path.join(env.dataDir, "ai-keys.json"),
+  /** The database servers' admin password (random, made at first start; see src/core/databases.ts). */
+  databasePassword: path.join(env.dataDir, "database-password"),
+  /** Measured memory of AI review batches per provider kind and model (src/core/review-memory.ts). */
+  reviewMemory: path.join(env.dataDir, "review-memory.json"),
   runs: path.join(env.dataDir, "runs"),
   logs: path.join(env.dataDir, "logs"),
   repos: path.join(env.workDir, "repos"),

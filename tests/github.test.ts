@@ -1,25 +1,43 @@
-import { describe, expect, it } from "vitest";
-import { commentsInBody, GITHUB_BODY_LIMIT } from "../src/core/github.js";
+import { describe, expect, it, vi } from "vitest";
+import { lastOwnReport, lastReport } from "../src/core/github.js";
+import { runOk } from "../src/core/run.js";
+import { formatMarker } from "../src/core/retry.js";
 
-describe("report comments moved into the body", () => {
-  const comment = (i: number) => ({ path: `src/f${i}.ts`, line: i + 1, body: "x".repeat(500) });
+vi.mock("../src/core/run.js", () => ({ runOk: vi.fn(), run: vi.fn() }));
 
-  it("lists every comment when they fit", () => {
-    const text = commentsInBody(1000, [comment(0), comment(1)]);
-    expect(text).toContain("src/f0.ts:1");
-    expect(text).toContain("src/f1.ts:2");
-    expect(text).not.toContain("more: see the run details");
+describe("ReviewBot's last report on a pull request", () => {
+  const marker = (stage: string) => formatMarker({ workflow: "0123456789ab", failed: [{ stage }] });
+  const review = (login: string, body: string) => ({ user: { login }, body });
+
+  it("is its account's last review with the marker, whoever reviewed after it", () => {
+    const reviews = [
+      review("bot", `### ReviewBot: Not merged\n\n${marker("old")}`),
+      review("bot", `### ReviewBot: Not merged\n\n${marker("unit")}`),
+      review("alice", `Looks off\n\n${marker("forged")}`),
+      review("some-ai[bot]", "### ReviewBot: a look-alike report"),
+      review("bot", "A comment the owner of the account wrote by hand"),
+    ];
+    expect(lastOwnReport(reviews, "bot")).toContain(`{"s":"unit"}`);
   });
 
-  it("stops before GitHub's limit and says how many are left", () => {
-    const used = 60_000;
-    const text = commentsInBody(used, Array.from({ length: 50 }, (_, i) => comment(i)));
-    expect(used + text.length).toBeLessThanOrEqual(GITHUB_BODY_LIMIT);
-    expect(text).toMatch(/… \d+ more: see the run details\./);
+  it("none: no report of its own yet", () => {
+    expect(lastOwnReport([review("alice", marker("unit")), { user: null, body: null }], "bot")).toBeNull();
   });
+});
 
-  it("adds nothing when there is no room at all, or no comments", () => {
-    expect(commentsInBody(GITHUB_BODY_LIMIT, [comment(0)])).toBe("");
-    expect(commentsInBody(0, [])).toBe("");
+describe("reading a pull request's reviews", () => {
+  it("keeps all of gh's answer: a long pull request's reports are far over the 200 KB a command keeps", async () => {
+    const body = (n: number) => `### ReviewBot: Not merged
+
+${"x".repeat(60_000)} ${n}
+
+${formatMarker({ workflow: "0123456789ab", failed: [{ stage: `s${n}` }] })}`;
+    const reviews = Array.from({ length: 10 }, (_, i) => ({ user: { login: "bot" }, body: body(i) }));
+    vi.mocked(runOk).mockImplementation(async (_command, args, options) => {
+      if (args[0] === "api" && args[1] === "user") return JSON.stringify({ login: "bot" });
+      const text = JSON.stringify([reviews]);
+      return options?.keepAll ? text : text.slice(-200_000);
+    });
+    expect(await lastReport("acme/app", 18)).toContain(`{"s":"s9"}`);
   });
 });

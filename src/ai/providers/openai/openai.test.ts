@@ -24,4 +24,11 @@ describe("OpenAI provider module", () => {
     expect(api.requests[0].body.temperature).toBeUndefined();
     expect(answer.complete).toBe(false);
   });
+
+  it("the reasoning level is reasoning_effort", async () => {
+    const api = fakeApi("stop");
+    const provider = aiProviderSchema.parse({ id: "gpt", name: "ChatGPT", kind: "openai", model: "gpt-test", reasoning: "medium" });
+    await complete({ provider, key: "sk-k", model: "gpt-test", system: "s", user: "u" }, api.fetchImpl);
+    expect(api.requests[0].body.reasoning_effort).toBe("medium");
+  });
 });
