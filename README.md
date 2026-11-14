@@ -8,7 +8,7 @@ A self-hosted pull request bot for GitHub repositories. It runs your checks on a
 - **Stages** in any order, each `sync` or `async`: `command` (shell steps) and `ai-review`.
 - **AI review you can trust**: a batch counts only when ReviewBot can prove the model read every line of it. Claude, ChatGPT, Qwen, Gemini or a local model; each provider is a folder you can add or remove.
 - **Admin UI** with live progress and logs, history, and editors for repositories, stages and settings.
-- **AI agents** administer it over MCP; for Claude Code there is a plugin with a skill.
+- **AI agents** administer it over MCP; for Claude Code and Codex there is a plugin with a skill.
 - **Updates itself** from its image registry, never in the middle of a check, and rolls back when a new version does not start.
 
 ## Contents
@@ -85,6 +85,15 @@ Updates of the plugin (its skill) come from this repository: `claude plugin upda
 
 In VS Code, this link opens the plugin's install dialog: `vscode://anthropic.claude-code/install-plugin?plugin=reviewbot&marketplace=Hakuhonoo/reviewbot`. GitHub does not render it as a link, so copy it into your browser.
 
+**Codex.** The same plugin installs in Codex (CLI, IDE extension and the desktop app): it adds the skill. A Codex plugin cannot ask for your ReviewBot's address, so you connect the server yourself, once; **Settings → MCP tokens** shows these commands with your address and token filled in too:
+
+```sh
+codex plugin marketplace add Hakuhonoo/reviewbot && codex plugin add reviewbot@reviewbot
+codex mcp add reviewbot --url http://localhost:8480/mcp --bearer-token-env-var REVIEWBOT_TOKEN
+```
+
+Codex sends the token from the environment variable `REVIEWBOT_TOKEN`, so it is never written to `~/.codex/config.toml`: set it (`setx REVIEWBOT_TOKEN rbt_…` on Windows, `export REVIEWBOT_TOKEN=rbt_…` in your shell profile elsewhere) and restart Codex. Updates of the skill: `codex plugin marketplace upgrade reviewbot && codex plugin add reviewbot@reviewbot`.
+
 **Other MCP clients.** Use `http://localhost:8480/mcp` (Streamable HTTP) with the header `Authorization: Bearer <token>`. Without the plugin (not together with it, or the server is connected twice), Claude Code can connect the server directly:
 
 ```sh
@@ -104,7 +113,7 @@ This starts the admin UI with made-up repositories and history at <http://localh
 
 1. **Events.** For every enabled repository ReviewBot runs [`gh webhook forward`](https://github.com/cli/gh-webhook). It opens an outgoing connection, creates a temporary repository webhook for `pull_request` events and relays the deliveries into the container (see [Security model](#security-model) for how they are authenticated). When the forwarder stops, its webhook is removed. A check starts on `opened`, `synchronize`, `reopened`, `ready_for_review`, and on `edited` when the base branch changed (a pull request opened against another branch and then moved onto the configured one).
    - **At start**, and after a forwarder restart, ReviewBot scans the open pull requests. It queues every head where some stage has no final status (`success` or `failure`). A pull request pushed while the machine was off is checked when it comes back.
-   - **While a forwarder is down**, its repository is scanned every `fallbackPollMinutes` (default 15).
+   - **Every `fallbackPollMinutes`** (default 15) each repository is scanned again. While its forwarder is down, the scan queues like the one at start. While it is up, the scan queues only pushes whose event never arrived: heads that have no ReviewBot status at all, that ReviewBot has not queued since it started, and that are still so two minutes later (an event can be on its way). GitHub's relay can refuse a delivery while the forwarder stays connected, and GitHub does not resend it. A forwarder that lost an event is reconnected.
 2. **Eligibility.** A pull request must be open, not a draft, come from a branch of the same repository (forks never run) and target the configured base branch.
 3. **Queue.** One queue for all repositories; up to `maxParallelRuns` pull requests are checked at the same time, the others wait in order. A pull request whose older commit is still being checked waits for that run to end, and the ones behind it may start first. A newer commit of a queued pull request replaces the older one and keeps its place. A newer commit of the pull request being checked stops that run at once. The commit being checked is never queued twice. Requeueing (base moved) never overwrites a newer commit that is already waiting.
 4. **Test merge.** Each run merges the head into the base branch's tip at that moment (`git merge-tree`, no working tree, no hooks) and checks that merge commit: what is checked is what would land. GitHub's own `refs/pull/N/merge` is not used, because GitHub rebuilds it lazily and can leave it on an old base for long (for example after a pull request is moved to another base branch). A pull request that conflicts with the base fails every stage with "Conflicts with main".
@@ -142,9 +151,11 @@ Example: a Node.js app with a database and browser tests, [`examples/node-app.js
 A list of steps, each a shell command (`sh -c`) with a timeout and optional extra env. They run in order and stop at the first failure.
 
 - **User.** Steps run as the unprivileged user `runner` (uid 1500).
-- **Environment.** An allowlist: `PATH`, `HOME`, `LANG`, `CI=true`, the npm cache, `PLAYWRIGHT_BROWSERS_PATH`, the repository's `env`, the step's `env`, and `REVIEWBOT_REPO`, `REVIEWBOT_PR`, `REVIEWBOT_SHA`, `REVIEWBOT_BASE_SHA`, `REVIEWBOT_STAGE`, `REVIEWBOT_SLOT`, `REVIEWBOT_PORT` (and `REVIEWBOT_PORT_1` … `_9`) and `REVIEWBOT_WORKSPACE`, plus the addresses of its [databases](#databases). `${REVIEWBOT_*}` placeholders in env values are expanded. No GitHub token or AI credential is ever visible.
+- **Environment.** An allowlist: `PATH`, `HOME`, `LANG`, `CI=true`, the npm cache, `PLAYWRIGHT_BROWSERS_PATH`, the repository's `env`, the step's `env`, and `REVIEWBOT_REPO`, `REVIEWBOT_PR`, `REVIEWBOT_SHA`, `REVIEWBOT_BASE_SHA`, `REVIEWBOT_STAGE`, `REVIEWBOT_SLOT`, `REVIEWBOT_PORT` (and `REVIEWBOT_PORT_1` … `_9`), `REVIEWBOT_WORKSPACE` and `REVIEWBOT_PROCESS` (the stage's process tag, see below), plus the addresses of its [databases](#databases). `${REVIEWBOT_*}` placeholders in env values are expanded. No GitHub token or AI credential is ever visible.
 - **Workspace.** `shared` (the default) is the job's test-merge worktree: stages see each other's files, such as `node_modules` or a build. `own` is a separate checkout of the same commit.
 - **Timeouts and cancel** stop the whole process group (npm, servers, browsers), not only the first process.
+- **Nothing outlives its stage.** Some tools start their children in a session of their own, out of reach of the process group (Playwright's `webServer` does: a cancelled e2e shard used to leave its `next start` running, holding the port and a CPU). So every command a stage runs carries `REVIEWBOT_PROCESS=<slot>:<run>:<stage>` in its environment, and its children inherit it. When a stage ends (passed, failed, timed out or cancelled), ReviewBot stops every process with that tag (SIGTERM, then SIGKILL after 5 s), and at the end of the run whatever the run left. A run also starts by stopping what an earlier run in its slot left, and at startup ReviewBot stops every process of `runner` and `reviewer`. Each stop is written to the stage's or the run's log.
+- **Ports are checked.** Before the first stage, the slot's ten ports must be free. If one is still in use by a process that is not this run's, the run ends with `error` and names the port and the process (`port 30001 (pid 10438) of slot 0 still in use …`; the job log has its command line) instead of failing later with `EADDRINUSE`.
 
 **Async stages share resources.** Two command stages that can run at the same time share the database from the repository env, and also the worktree when both use `shared`. Running Vitest while Playwright reseeds the same database breaks tests. The UI and MCP show a warning for every such pair. Fix it in one of these ways:
 - make the later stage `sync`;
@@ -157,6 +168,7 @@ An `ai-review` stage only reads, so it can safely run alongside anything.
 - **Database:** the repository's [databases](#databases): ReviewBot makes fresh ones for each run and drops them afterwards.
 - **Ports:** `${REVIEWBOT_PORT}` is a port of this run alone (30000 + 10 × its slot; `${REVIEWBOT_PORT_1}` … `_9` are the next ones), e.g. `PORT=${REVIEWBOT_PORT}` and `BASE_URL=http://localhost:${REVIEWBOT_PORT}`. Two runs at the same time never get the same ports. The stages of one run share them: an async stage that starts a second server takes `${REVIEWBOT_PORT_1}` in its step env.
 - Or set `maxParallelRuns` to `1`.
+- **CPU and memory are shared, not split.** A heavy run (type checking, a production build, several Playwright shards each with its own server and browser) can fill the container on its own; two at once can push stages past their timeouts or out of memory (a build killed with exit 137). On a developer machine with the default limits, `maxParallelRuns: 1` is the safe value for such repositories; raise it when runs are light or the container has more CPUs (see [Resources](#resources)).
 
 ### Databases
 
@@ -259,6 +271,18 @@ docker exec reviewbot reviewbot reset-password # back to the default password "a
 docker compose -f deploy/docker-compose.yml down   # stop (removes the temporary webhooks)
 ```
 
+## Resources
+
+Checks run on the developer's machine, so the `reviewbot` container is capped and yields: at most 4 CPUs and 10 GB of memory, and a low CPU weight (`cpu_shares` 256, Docker's default is 1024), so when other containers are busy it gets a quarter of their share and runs on the CPU they leave free. Change them in a `.env` file next to `deploy/docker-compose.yml`:
+
+| Variable | Default | |
+| --- | --- | --- |
+| `REVIEWBOT_CPUS` | `4` | Hard cap on CPUs. Parallel stages and parallel runs share it. |
+| `REVIEWBOT_CPU_SHARES` | `256` | Weight against other containers when the CPU is contended. |
+| `REVIEWBOT_MEMORY` | `10g` | Memory limit. |
+
+`docker compose up -d` applies a change; `docker update --cpus <n> --cpu-shares <n> reviewbot` applies it to the running container, and the updater keeps those values when it replaces the container (it copies the container's host configuration).
+
 ## Admin UI
 
 <http://localhost:8480> (published on `127.0.0.1` only; set `REVIEWBOT_HOST_PORT` to change the port).
@@ -279,7 +303,7 @@ Live updates use server-sent events (`/api/events`).
 
 ## MCP for AI agents
 
-For Claude Code, the [plugin](#connect-your-ai-agent) sets this up and adds a skill: [`plugins/reviewbot/`](plugins/reviewbot/) holds it, and this repository is its marketplace ([`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json)). The server also describes itself to every MCP client: what ReviewBot does, how to find out why a pull request did not merge, and what to ask the user about first.
+For Claude Code, the [plugin](#connect-your-ai-agent) sets this up and adds a skill; for Codex it adds the skill. [`plugins/reviewbot/`](plugins/reviewbot/) holds both (`.claude-plugin/` and `.codex-plugin/` share its `skills/`), and this repository is their marketplace ([`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json), [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json)). The server also describes itself to every MCP client: what ReviewBot does, how to find out why a pull request did not merge, and what to ask the user about first.
 
 Endpoint: `http://localhost:8480/mcp`, Streamable HTTP (stateless), with `Authorization: Bearer <token>`. Create and revoke tokens under **Settings → MCP tokens**. A token is shown once and stored as a SHA-256 hash. It can do everything the admin UI can, except changing the password and managing tokens.
 
@@ -302,7 +326,7 @@ Tools:
 | Area | Tools |
 |------|-------|
 | Queue and status | `get_status` |
-| Runs and logs | `list_runs` (filter by status or search), `run_stats`, `get_run`, `get_run_log` |
+| Runs and logs | `list_runs` (filter by status or search), `run_stats`, `get_run`, `wait_for_run`, `get_run_log` (while a run is running, both mark what they return as `partial`) |
 | Pull requests | `rerun_pr`, `cancel_pr` |
 | Repositories | `list_repos`, `get_repo`, `add_repo`, `update_repo` |
 | Stages | `list_stages`, `get_stage`, `upsert_stage`, `delete_stage`, `replace_stages` |
@@ -387,7 +411,7 @@ The whole configuration is `/data/config.json`, edited through the UI or MCP and
 | `minSeverity` | `medium` | AI review findings are rated `critical`, `high`, `medium`, `low` or `notice`. Those at or above this block the merge, are posted (each marked with its severity) and are retried first; the ones below only go to the run log. A configuration that stored it as 1-5 keeps its level (1 notice … 5 critical). |
 | `maxParallelBatches` | `8` | AI review batches running at the same time (1-100), all runs and AI providers together, shared evenly between the runs. Batches that run a process here also count against `reviewMemoryBudgetMb`. |
 | `reviewMemoryBudgetMb` | `4096` | Memory planned for the AI review batches that run a process here (a CLI provider), all runs together: as many run at once as fit, each counted with what such batches were measured to take, shared evenly between the runs. API batches take none of it. An estimate, not a limit. |
-| `fallbackPollMinutes` | `15` | Catch-up scans while a forwarder is down; `0` = off. |
+| `fallbackPollMinutes` | `15` | Catch-up scans of every repository, for events no forwarder delivered; `0` = off. |
 | `historyLimit` | `500` | Runs (and their logs) kept. |
 | `publicUrl` | `""` | Address of the UI; commit statuses then link to the run. |
 | `updates` | see below | The self-updater. A change sends only the fields to change; the others stay. |
@@ -465,7 +489,7 @@ Layout:
 | `public/` | Admin UI (plain JavaScript, no build step). |
 | `docker/` | Image. |
 | `deploy/` | Compose file. |
-| `plugins/reviewbot/`, `.claude-plugin/` | The Claude Code plugin (MCP server and skill) and the marketplace that lists it. |
+| `plugins/reviewbot/`, `.claude-plugin/`, `.agents/plugins/` | The Claude Code plugin (MCP server and skill), the Codex plugin (the same skill) and the marketplaces that list them. |
 | `scripts/` | Release scripts, and `demo.ts` (the demo above). |
 | `docs/images/` | The screenshots of this README, taken from `npm run demo`. |
 

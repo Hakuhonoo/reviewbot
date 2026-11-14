@@ -1,5 +1,6 @@
 import type { CommandStage, Step } from "../config/schema.js";
 import { paths } from "../env.js";
+import { PROCESS_TAG } from "../core/processes.js";
 import { run } from "../core/run.js";
 import type { StepRun } from "../core/runs.js";
 import type { StageContext, StageOutcome } from "./types.js";
@@ -59,9 +60,12 @@ export const slotPort = (slot: number, index = 0) => 30_000 + slot * 10 + index;
 export type RunnerScope = Pick<StageContext, "env" | "repo" | "job"> & { stageId: string };
 
 /** The only environment pull request code gets. */
-export function commandEnv(ctx: Pick<StageContext, "env" | "repo" | "stage" | "job" | "databaseEnv">, workspace: string, step: Pick<Step, "env">): NodeJS.ProcessEnv {
+export function commandEnv(ctx: Pick<StageContext, "env" | "repo" | "stage" | "job" | "databaseEnv" | "processTag">, workspace: string, step: Pick<Step, "env">): NodeJS.ProcessEnv {
   // The databases' addresses are between the repository env and the step's: a step can still override them.
-  return runnerEnv({ ...ctx, stageId: ctx.stage.id }, workspace, [ctx.databaseEnv ?? {}, step.env]);
+  const env = runnerEnv({ ...ctx, stageId: ctx.stage.id }, workspace, [ctx.databaseEnv ?? {}, step.env]);
+  // Last, so no env setting replaces it: the bot finds what this stage left running by it (src/core/processes.ts).
+  if (ctx.processTag) env[PROCESS_TAG] = ctx.processTag;
+  return env;
 }
 
 /**
@@ -95,7 +99,7 @@ export function runnerEnv(scope: RunnerScope, workspace: string, layers: readonl
   return base;
 }
 
-/** `${REVIEWBOT_*}` placeholders in env values; anything else is left as written. */
+/** `${REVIEWBOT_*}` placeholders in env values (`${REVIEWBOT_PORT_1}` too); anything else is left as written. */
 export function expandVars(value: string, vars: Record<string, string>): string {
-  return value.replace(/\$\{(REVIEWBOT_[A-Z_]+)\}/g, (match, name: string) => vars[name] ?? match);
+  return value.replace(/\$\{(REVIEWBOT_[A-Z0-9_]+)\}/g, (match, name: string) => vars[name] ?? match);
 }

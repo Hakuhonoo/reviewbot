@@ -5,13 +5,22 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
-// The bot posts "Queued" statuses itself; nothing here may reach GitHub.
-vi.mock("../src/core/github.js", async (original) => ({ ...(await original<typeof import("../src/core/github.js")>()), setStatus: async () => undefined }));
+// The open pull requests and their heads' statuses, as the catch-up scans read them.
+const github = vi.hoisted(() => ({ open: [] as PullRequestSummary[], statuses: new Map<string, Map<string, string>>() }));
 
-const { Bot } = await import("../src/core/bot.js");
+// The bot posts "Queued" statuses itself; nothing here may reach GitHub.
+vi.mock("../src/core/github.js", async (original) => ({
+  ...(await original<typeof import("../src/core/github.js")>()),
+  setStatus: async () => undefined,
+  listOpenPullRequests: async () => github.open,
+  getStatuses: async (_repo: string, sha: string) => github.statuses.get(sha) ?? new Map(),
+}));
+
+const { Bot, MISSED_EVENT_GRACE_MS } = await import("../src/core/bot.js");
 const { ConfigStore } = await import("../src/config/store.js");
 const { RunStore } = await import("../src/core/runs.js");
 const { loadEnv } = await import("../src/env.js");
+import type { PullRequestSummary } from "../src/core/decisions.js";
 import type { StageContext, StageOutcome } from "../src/stages/types.js";
 
 const REPO = "acme/app";
@@ -29,6 +38,7 @@ function setup(maxParallelRuns: number) {
   const gates = new Map<string, (o: StageOutcome) => void>();
   const slots = new Map<string, number>();
   const ended: string[] = [];
+  const forwarders: ChildProcess[] = [];
   const env = { ...loadEnv({}), dataDir: dir, workDir: dir, dropPrivileges: false };
   const bot = new Bot(env, config, new RunStore(path.join(dir, "runs"), path.join(dir, "logs")), (t) => t, {
     stageRunner: (ctx: StageContext) =>
@@ -50,9 +60,13 @@ function setup(maxParallelRuns: number) {
       getBranchSha: async () => "b",
       lastReport: async () => null,
     },
-  }, () => Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: () => true }) as unknown as ChildProcess);
+  }, () => {
+    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn(() => true) }) as unknown as ChildProcess;
+    forwarders.push(child);
+    return child;
+  });
   const open = (key: string) => gates.get(key)?.({ state: "success", description: "ok" });
-  return { bot, config, open, ended, slots };
+  return { bot, config, open, ended, slots, forwarders };
 }
 
 describe("bot with parallel runs", () => {
@@ -106,5 +120,85 @@ describe("bot with parallel runs", () => {
     expect(bot.status().running.map((j) => j.number)).toEqual([1, 2, 3]);
     for (const n of [1, 2, 3]) open(`${n}@s${n}`);
     await bot.queue.idle();
+  });
+});
+
+describe("catch-up scans", () => {
+  /** A bot whose queue is paused: what the scans queue waits, so only the queue is looked at. */
+  function paused() {
+    const s = setup(1);
+    s.config.update((c) => {
+      c.settings.paused = true;
+    });
+    return s;
+  }
+  const waiting = (bot: InstanceType<typeof Bot>) => bot.status().waiting.map((j) => `${j.number}:${j.reason}`);
+
+  it("count as missed only the heads without a status that nothing queued, still so after the grace period", async () => {
+    vi.useFakeTimers();
+    try {
+      const { bot } = paused();
+      // #1: its event never arrived; #2: an error (retried at start, not here); #3: finished;
+      // #4: its event arrives during the grace period; #5: queued, but its "Queued" status was never posted.
+      github.open = [pr(1, "a1"), pr(2, "a2"), pr(3, "a3"), pr(4, "a4"), pr(5, "a5")];
+      github.statuses = new Map([
+        ["a2", new Map([["reviewbot/unit", "error"]])],
+        ["a3", new Map([["reviewbot/unit", "failure"]])],
+      ]);
+      bot.offer(pr(5, "a5"), "webhook");
+      bot.queue.remove(REPO, 5);
+      const scan = (bot as unknown as { missedEvents: (repo: string) => Promise<number> }).missedEvents(REPO);
+      await vi.advanceTimersByTimeAsync(MISSED_EVENT_GRACE_MS / 2);
+      expect(waiting(bot)).toEqual([]);
+      bot.offer(pr(4, "a4"), "webhook");
+      await vi.advanceTimersByTimeAsync(MISSED_EVENT_GRACE_MS / 2);
+      expect(await scan).toBe(1);
+      expect(waiting(bot)).toEqual(["4:webhook", "1:missed webhook"]);
+      await bot.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("run every fallbackPollMinutes, and a forwarder that is up but lost an event is reconnected", async () => {
+    vi.useFakeTimers();
+    try {
+      const { bot, forwarders } = paused();
+      github.open = [pr(2, "b2")];
+      github.statuses = new Map([["b2", new Map([["reviewbot/unit", "error"]])]]);
+      bot.start();
+      await vi.advanceTimersByTimeAsync(0);
+      // The startup scan retries the error.
+      expect(waiting(bot)).toEqual(["2:startup"]);
+      bot.queue.remove(REPO, 2);
+      expect(forwarders).toHaveLength(1);
+      forwarders[0].stdout!.emit("data", Buffer.from("Forwarding Webhook events from GitHub...\n"));
+
+      // A push just before the scan, its event on its way: the scan leaves it to the event and the
+      // forwarder stays.
+      github.open = [pr(2, "b2"), pr(3, "c3")];
+      await vi.advanceTimersByTimeAsync(15 * 60_000);
+      bot.offer(pr(3, "c3"), "webhook");
+      await vi.advanceTimersByTimeAsync(MISSED_EVENT_GRACE_MS);
+      expect(waiting(bot)).toEqual(["3:webhook"]);
+      expect(forwarders[0].kill).not.toHaveBeenCalled();
+      bot.queue.remove(REPO, 3);
+
+      // A push whose event never arrived: queued at the next scan once the grace period is over.
+      github.open = [pr(1, "a1"), pr(2, "b2"), pr(3, "c3")];
+      await vi.advanceTimersByTimeAsync(15 * 60_000 - MISSED_EVENT_GRACE_MS);
+      expect(waiting(bot)).toEqual([]);
+      await vi.advanceTimersByTimeAsync(MISSED_EVENT_GRACE_MS);
+      expect(waiting(bot)).toEqual(["1:missed webhook"]);
+      expect(forwarders[0].kill).toHaveBeenCalledWith("SIGINT");
+
+      // Its exit restarts it with a new webhook.
+      forwarders[0].emit("exit", null);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(forwarders).toHaveLength(2);
+      await bot.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

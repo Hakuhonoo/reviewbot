@@ -35,6 +35,11 @@ export type StageContext = {
   redact: (text: string) => string;
   /** Command stages: the addresses of the databases this stage gets (the run's, or its own). */
   databaseEnv?: Record<string, string>;
+  /**
+   * Command stages: `REVIEWBOT_PROCESS` in the environment of every command (src/core/processes.ts),
+   * by which the bot stops what the stage left running.
+   */
+  processTag?: string;
   /** Review stages only: which batches this part of the run reviews. */
   focus?: ReviewFocus;
 };

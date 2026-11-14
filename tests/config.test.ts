@@ -111,6 +111,37 @@ describe("environment for pull request code", () => {
     expect(env).toMatchObject({ DATABASE_URL: "postgresql://db/app_e2e", OTHER: "${HOME}", PORT: "3120", NODE_ENV: "production", REVIEWBOT_PR: "3", REVIEWBOT_SLOT: "2", REVIEWBOT_WORKSPACE: "/work/tree", CI: "true" });
     expect(expandVars("${REVIEWBOT_NOPE}", {})).toBe("${REVIEWBOT_NOPE}");
   });
+
+  it("carries the stage's process tag, which neither the repository env nor a step's env replaces", () => {
+    const env = commandEnv(
+      {
+        env: loadEnv({}),
+        repo: { env: { REVIEWBOT_PROCESS: "repo" } } as never,
+        stage: { id: "e2e-1" } as never,
+        job: { repo: "acme/app", number: 3, sha: "abc", baseSha: "def", mergeSha: "m", slot: 0 },
+        processTag: "0:run-1:e2e-1",
+      },
+      "/work/tree",
+      { env: { REVIEWBOT_PROCESS: "step" } }
+    );
+    expect(env.REVIEWBOT_PROCESS).toBe("0:run-1:e2e-1");
+  });
+
+  it("expands the numbered ports in step env, each a port of the run's slot", () => {
+    const env = commandEnv(
+      {
+        env: loadEnv({}),
+        repo: { env: { PORT: "${REVIEWBOT_PORT}" } } as never,
+        stage: { id: "e2e-2" } as never,
+        job: { repo: "acme/app", number: 3, sha: "abc", baseSha: "def", mergeSha: "m", slot: 2 },
+      },
+      "/work/tree",
+      { env: { PORT: "${REVIEWBOT_PORT_2}", APP_URL: "http://localhost:${REVIEWBOT_PORT_9}", LAST: "${REVIEWBOT_PORT_10}" } }
+    );
+    expect(env).toMatchObject({ PORT: "30022", APP_URL: "http://localhost:30029", REVIEWBOT_PORT: "30020", REVIEWBOT_PORT_2: "30022" });
+    // Only the ports of the slot exist: an unknown placeholder stays as written.
+    expect(env.LAST).toBe("${REVIEWBOT_PORT_10}");
+  });
 });
 
 describe("parallel runs setting", () => {

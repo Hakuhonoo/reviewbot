@@ -1,0 +1,25 @@
+{
+  "name": "reviewbot",
+  "version": "1.2.0",
+  "description": "Administer a ReviewBot server from Codex: why a pull request did not merge, run logs, re-runs, repositories and stages, AI providers and updates.",
+  "author": { "name": "Arendariuk Andrii", "url": "https://github.com/Hakuhonoo" },
+  "homepage": "https://github.com/Hakuhonoo/reviewbot",
+  "repository": "https://github.com/Hakuhonoo/reviewbot",
+  "license": "Apache-2.0",
+  "keywords": ["code-review", "pull-requests", "ci", "merge", "mcp"],
+  "skills": "./skills/",
+  "mcpServers": "./.codex-mcp.json",
+  "interface": {
+    "displayName": "ReviewBot",
+    "shortDescription": "Run and explain your ReviewBot merge checks",
+    "longDescription": "Teaches Codex to operate your self-hosted ReviewBot through its MCP server: why a pull request did not merge, the queue, run logs and review findings, re-running or cancelling a check, repositories and stages, test databases, AI review providers and self-updates. Connect the server once with codex mcp add (the address is your own ReviewBot's).",
+    "developerName": "Arendariuk Andrii",
+    "category": "Developer Tools",
+    "capabilities": ["Interactive", "Write"],
+    "websiteURL": "https://github.com/Hakuhonoo/reviewbot",
+    "defaultPrompt": [
+      "What is ReviewBot doing?",
+      "Why didn't my pull request merge?"
+    ]
+  }
+}

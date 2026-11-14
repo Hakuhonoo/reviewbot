@@ -14,6 +14,10 @@ COPY examples ./examples
 COPY public ./public
 # The scripts are typechecked, and tests use some of them.
 COPY scripts ./scripts
+# The agent plugins and their marketplaces: tests check them (tests/plugins.test.ts).
+COPY .claude-plugin ./.claude-plugin
+COPY .agents ./.agents
+COPY plugins ./plugins
 # What the AI provider folders need in the image (src/ai/providers/<kind>/install.sh), collected
 # apart so the final stage reinstalls only when one of these scripts changes.
 RUN mkdir /provider-install && for d in src/ai/providers/*/; do \

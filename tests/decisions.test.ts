@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { gateChecks, isEligiblePullRequest, mergeDecision, needsRun, pullRequestFromEvent, verifySignature, type PullRequestSummary } from "../src/core/decisions.js";
+import { gateChecks, isEligiblePullRequest, mergeDecision, needsRun, neverSeen, pullRequestFromEvent, verifySignature, type PullRequestSummary } from "../src/core/decisions.js";
 import { redactSecrets } from "../src/env.js";
 import { statusDescription } from "../src/util.js";
 
@@ -147,6 +147,15 @@ describe("statuses", () => {
     expect(needsRun(statuses, ["checks", "e2e", "review"])).toBe(true);
     expect(needsRun(new Map([["reviewbot/checks", "error"]]), ["checks"])).toBe(true);
     expect(needsRun(new Map([["reviewbot/checks", "pending"]]), ["checks"])).toBe(true);
+  });
+
+  it("treats a head as never seen only when no stage has any status on it", () => {
+    expect(neverSeen(new Map(), ["checks", "e2e"])).toBe(true);
+    expect(neverSeen(new Map([["ci/other", "success"]]), ["checks"])).toBe(true);
+    // Queued, running, interrupted or finished: ReviewBot knows the head.
+    for (const state of ["pending", "error", "failure", "success"]) expect(neverSeen(new Map([["reviewbot/checks", state]]), ["checks", "e2e"])).toBe(false);
+    // No stages: nothing would post a status, so nothing is ever missed.
+    expect(neverSeen(new Map(), [])).toBe(false);
   });
 
   it("keeps descriptions within GitHub's limit on one line", () => {

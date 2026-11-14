@@ -16,6 +16,8 @@ import { RunStore, type RunRecord } from "./runs.js";
 import { isFailed, isJobDone, jobSucceeded, stagesToStart, type StageState } from "./scheduler.js";
 import { databaseName, type DatabaseOps } from "./databases.js";
 import { databaseMode, type Database } from "../config/schema.js";
+import { describeProcs, noReaper, processTag, runTagPrefix, slotTagPrefix, type ProcessReaper } from "./processes.js";
+import { slotPort } from "../stages/command.js";
 
 /** Why a job was stopped from outside. */
 export type AbortReason = "superseded" | "cancelled" | "shutdown";
@@ -33,6 +35,8 @@ export type ExecutorDeps = {
   /** Makes and drops the repository's databases (src/core/databases.ts). */
   databases?: DatabaseOps;
   github?: Partial<GitHubOps>;
+  /** Stops what pull request code left running and checks the slot's ports (src/core/processes.ts); none when left out. */
+  processes?: ProcessReaper;
 };
 
 type GitHubOps = {
@@ -172,6 +176,16 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
   }
 
   const trees: string[] = [];
+  const procs = deps.processes ?? noReaper;
+  /** Stops the processes with this tag (prefix) that are still running, and says so in the log. */
+  const stopLeft = async (prefix: string, log: (text: string) => void) => {
+    try {
+      const stopped = await procs.stopTagged(prefix);
+      if (stopped.length) log(deps.redact(`\n[${new Date().toISOString()}] stopped ${stopped.length} process${stopped.length > 1 ? "es" : ""} left running: ${describeProcs(stopped)}\n`));
+    } catch (error) {
+      jobLog(`could not stop the processes left running: ${errorMessage(error)}`);
+    }
+  };
   // Databases (src/core/databases.ts): the run's, made before the first stage when a command stage
   // uses them, and dropped in `finally` whatever happened; a stage's own ones around that stage.
   const runDatabases = repo.databases.filter((db) => stages.some((s) => databaseMode(s, db.id) === "run"));
@@ -235,6 +249,18 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
     save();
     jobLog(`test merge ${shortSha(target.mergeSha)} on ${repo.baseBranch} ${shortSha(target.baseSha)}`);
     stageJob = { repo: job.repo, number: job.number, sha: job.sha, baseSha: target.baseSha, mergeSha: target.mergeSha, slot: job.slot ?? 0 };
+    // The slot is this run's now, and nothing of it runs yet: whatever an earlier run in the slot
+    // left running goes, and the slot's ports must be free before a stage can listen on them.
+    const slot = stageJob.slot;
+    const leftovers = await procs.stopTagged(slotTagPrefix(slot));
+    if (leftovers.length) jobLog(deps.redact(`stopped ${leftovers.length} process${leftovers.length > 1 ? "es" : ""} an earlier run in slot ${slot} left running: ${describeProcs(leftovers)}`));
+    const busy = await procs.busyPorts(Array.from({ length: 10 }, (_, i) => slotPort(slot, i)));
+    if (busy.length) {
+      // The command line stays in the job log (redacted): the error goes to GitHub, and a command line can hold anything.
+      for (const b of busy) if (b.command) jobLog(deps.redact(`port ${b.port} is held by pid ${b.pid}: ${b.command.slice(0, 200)}`));
+      const what = busy.map((b) => `${b.port}${b.pid !== undefined ? ` (pid ${b.pid})` : ""}`).join(", ");
+      throw new Error(`port${busy.length > 1 ? "s" : ""} ${what} of slot ${slot} still in use by a process that is not this run's; stop it and check again`);
+    }
     if (runDatabases.length) {
       const list = runDatabases.map((db) => instance(db));
       run.databases = { names: list.map((x) => x.name), state: "running", description: "Making the databases", startedAt: Date.now() };
@@ -313,6 +339,7 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
         },
         aiKey: (id) => aiKeys.get(id),
         redact: deps.redact,
+        ...(stage.kind === "command" ? { processTag: processTag(stageJob!.slot, run.id, stage.id) } : {}),
         focus:
           part === "first" && split(stage.id)
             ? { files: focus!.files.get(stage.id) }
@@ -338,6 +365,9 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
           outcome = { state: "error", description: `Stage error: ${errorMessage(error)}` };
           ctx.log(`\n${deps.redact(errorMessage(error))}\n`);
         }
+        // Passed, failed, timed out or cancelled: nothing the stage started outlives it (a server
+        // in a session of its own escapes the kill of the process group).
+        if (ctx.processTag) await stopLeft(ctx.processTag, ctx.log);
         await dropDatabases(made, ctx.log);
         const signal = controllers[i].signal;
         let state: StageState = outcome.state;
@@ -486,6 +516,8 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
     await statusAll("error", `ReviewBot error: ${message}`);
     return finish("error", message);
   } finally {
+    // Before the databases go: a server still running would keep its connections open.
+    if (stageJob) await stopLeft(runTagPrefix(stageJob.slot, run.id), (text) => deps.runs.appendLog(run.id, "job", text));
     if (runMade.length) {
       if (run.databases) Object.assign(run.databases, { dropStartedAt: Date.now() });
       save();

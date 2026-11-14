@@ -20,6 +20,16 @@ const prArg = z.number().int().positive().describe("Pull request number");
 const ok = (value: unknown) => ({ content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }] });
 const fail = (error: unknown) => ({ isError: true, content: [{ type: "text" as const, text: errorMessage(error) }] });
 
+const WAIT_DEFAULT_SECONDS = 50;
+const WAIT_MAX_SECONDS = 600;
+export const PARTIAL_NOTICE =
+  "This run is still running: what you see is partial, and the stages still running or waiting have not reported yet. Do not start fixing: call wait_for_run until it has finished, then fix every failure together in one push (a push now supersedes the check and loses the rest of its results).";
+
+/** Marks what an agent reads from a run still in progress, so it waits for the whole result instead of fixing the first error. */
+function withProgress<T extends { status: string }>(value: T): T | ({ partial: string } & T) {
+  return value.status === "running" ? { partial: PARTIAL_NOTICE, ...value } : value;
+}
+
 async function attempt(fn: () => unknown) {
   try {
     return ok(await fn());
@@ -34,6 +44,7 @@ export function createMcpServer(admin: Admin, version: string): McpServer {
     {
       instructions: [
         "ReviewBot checks pull requests from one queue, up to maxParallelRuns at the same time (one pull request never twice at once): on GitHub's test merge it runs the repository's ordered stages (command: shell steps as an unprivileged user; ai-review: an AI provider reads the diff in batches), posts a commit status per stage and one run report on the pull request, and merges only when every enabled stage succeeded, the head and base are unchanged, there is no do-not-merge label and merging is on. Neighbouring async stages run in parallel; a sync stage runs alone after everything before it passed. A repository's databases (set_databases) are made fresh for each run before the first stage and dropped after the last; the server starts by itself when a run needs it. An AI review that cannot prove it read every line is not_reviewed: an error, never a merge.",
+        "Let a check finish before fixing anything. While a run's status is running, its logs and stage states are partial: the first error you see is rarely the only one, the stages still running or waiting have not reported, and a push in the meantime supersedes the check and throws away the rest of its results. So when a run is running, call wait_for_run (again until it reports finished) instead of reading logs to start fixing; once it has finished, read every failed or errored stage and fix all of the failures together in one push. Do not cancel a check to fix sooner.",
         "Why a pull request did not merge: list_runs (repo, number, limit 1), then get_run (status, outcome, gate, stage states), then get_run_log with the failing stage's id as stream (or job). Run statuses: merged; passed (merging off or not allowed); failed (a stage failed or a review requested changes); error (could not judge: infrastructure, missing AI key, not_reviewed; retried at the next start, rerun_pr retries now); stale, superseded, conflict, requeued, cancelled.",
         "get_status shows the running jobs and the waiting pull requests; run_stats counts outcomes. rerun_pr queues the current head again; cancel_pr stops a check (ask the user first).",
         "Configuration: read first (list_repos, get_repo, list_stages, get_settings, list_ai_providers); every change is validated as a whole and fields not sent keep their values. Repository env is visible to pull request code: never put secrets there. AI provider keys are write-only (set_ai_provider_key). The AI agents that can review differ between installations: list_ai_kinds lists the installed provider kinds (never assume one), and only those can be used. The self-updater: get_updater, updater_action, and updates in update_settings.",
@@ -71,18 +82,38 @@ export function createMcpServer(admin: Admin, version: string): McpServer {
     ({ hours }) => attempt(() => admin.runStats(hours))
   );
 
-  server.registerTool("get_run", { description: "One run with its stages and the names of its log streams (`job` plus one per stage).", inputSchema: { run_id: z.string() }, annotations: readOnly }, ({ run_id }) =>
-    attempt(() => admin.getRun(run_id))
+  server.registerTool(
+    "get_run",
+    {
+      description: "One run with its stages and the names of its log streams (`job` plus one per stage). While it is running, `partial` says so: wait_for_run before acting on it.",
+      inputSchema: { run_id: z.string() },
+      annotations: readOnly,
+    },
+    ({ run_id }) => attempt(() => withProgress(admin.getRun(run_id)))
+  );
+
+  server.registerTool(
+    "wait_for_run",
+    {
+      description: `Wait until a run is no longer running (at most \`seconds\`, default ${WAIT_DEFAULT_SECONDS}) and return it like get_run, with \`finished\`. If it is still running, call it again: fix nothing until the run has finished.`,
+      inputSchema: { run_id: z.string(), seconds: z.number().int().min(1).max(WAIT_MAX_SECONDS).optional() },
+      annotations: readOnly,
+    },
+    ({ run_id, seconds }) =>
+      attempt(async () => {
+        const run = await admin.waitForRun(run_id, seconds ?? WAIT_DEFAULT_SECONDS);
+        return { finished: run.status !== "running", ...withProgress(run) };
+      })
   );
 
   server.registerTool(
     "get_run_log",
     {
-      description: "The tail of a run's log stream: `job` or a stage id. `bytes` defaults to 64 KB (max 5 MB).",
+      description: "The tail of a run's log stream: `job` or a stage id. `bytes` defaults to 64 KB (max 5 MB). While the run is running, `partial` says so: the log is not the run's result yet.",
       inputSchema: { run_id: z.string(), stream: z.string(), bytes: z.number().int().min(1024).max(5 * 1024 * 1024).optional() },
       annotations: readOnly,
     },
-    ({ run_id, stream, bytes }) => attempt(() => admin.getLog(run_id, stream, bytes))
+    ({ run_id, stream, bytes }) => attempt(() => withProgress({ ...admin.getLog(run_id, stream, bytes), status: admin.getRun(run_id).status }))
   );
 
   server.registerTool(

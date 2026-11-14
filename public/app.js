@@ -11,6 +11,9 @@ const state = {
   liveRunId: null,
   /** The running pull request shown on the overview (its jobKey), when several run. */
   selectedJob: null,
+  /** Pull requests that just left "Now running", kept on the overview a moment ({ job, until }). */
+  held: [],
+  holdTimer: null,
   selectedStream: null,
   logView: null,
   events: null,
@@ -425,7 +428,9 @@ function startEvents(reconnect = false) {
     }
   };
   es.addEventListener("status", (e) => {
+    const before = state.status;
     state.status = JSON.parse(e.data);
+    holdFinished(before, state.status);
     renderSideFoot();
     const page = currentPage();
     if (page === "dashboard") renderDashboardParts();
@@ -833,7 +838,7 @@ function renderSummary() {
     tile("Queue", `${status.waiting.length} waiting`, status.waiting.length ? `next: ${status.waiting[0].repo.split("/").pop()}#${status.waiting[0].number}` : "empty"),
     dayTile(tile),
     tile("Webhooks", status.forwarders.length ? `${up} / ${status.forwarders.length} live` : "—",
-      settings && settings.fallbackPollMinutes ? `catch-up scan every ${settings.fallbackPollMinutes} min if down` : "catch-up scan off"));
+      settings && settings.fallbackPollMinutes ? `catch-up scan every ${settings.fallbackPollMinutes} min` : "catch-up scan off"));
 }
 
 /** The last 24 hours: merged, and what did not make it. */
@@ -846,11 +851,39 @@ function dayTile(tile) {
   return tile("Last 24 h", `${merged} merged`, rest.length ? rest.join(" · ") : "nothing failed");
 }
 
+/** How long a finished pull request stays under "Now running", so its end (the databases dropped) shows. */
+const HOLD_MS = 5000;
+
+/** The pull requests that left the running ones with a run: held on the overview for HOLD_MS. */
+function holdFinished(before, now) {
+  if (!before) return;
+  const running = new Set(now.running.map(jobKey));
+  const until = Date.now() + HOLD_MS;
+  for (const j of before.running) {
+    if (!j.runId || running.has(jobKey(j))) continue;
+    state.held = state.held.filter((x) => jobKey(x.job) !== jobKey(j));
+    state.held.push({ job: j, until });
+  }
+}
+
+/** The pull requests shown under "Now running": the running ones, then the ones held after they finished. */
+function shownJobs(status) {
+  const now = Date.now();
+  const running = new Set(status.running.map(jobKey));
+  state.held = state.held.filter((x) => x.until > now && !running.has(jobKey(x.job)));
+  clearTimeout(state.holdTimer);
+  if (state.held.length) state.holdTimer = setTimeout(renderRunning, Math.min(...state.held.map((x) => x.until)) - now + 50);
+  return [...status.running, ...state.held.map((x) => x.job)];
+}
+
+/** A job of shownJobs that finished: it is only shown, it no longer runs. */
+const isHeld = (j) => state.held.some((x) => x.job === j);
+
 function renderRunning() {
   const status = state.status;
   if (!status || !document.getElementById("running")) return;
   const running = document.getElementById("running");
-  const jobs = status.running;
+  const jobs = shownJobs(status);
   // The pull request shown: the one picked, else the one that started first.
   const job = jobs.find((j) => jobKey(j) === state.selectedJob) || jobs[0];
   state.selectedJob = job ? jobKey(job) : null;
@@ -864,14 +897,15 @@ function renderRunning() {
     return;
   }
   const run = job.runId ? state.runs[job.runId] : null;
+  const held = isHeld(job);
   // replaceChildren, unlike h(), would show a null as the text "null".
   running.replaceChildren(...[
     jobs.length > 1 ? runningPicker(jobs, job) : h("h2", {}, "Now running"),
     h("div", { class: "row between" },
-      h("div", { class: "row" }, badge("running"), h("span", { class: "muted small" }, `${job.reason}${run ? ` · started ${ago(run.startedAt)}` : ""}`)),
+      h("div", { class: "row" }, badge(held && run ? run.status : "running"), h("span", { class: "muted small" }, `${job.reason}${run ? ` · started ${ago(run.startedAt)}` : ""}`)),
       h("div", { class: "row" },
         run ? h("a", { class: "button small", href: `#/runs/${run.id}` }, "Open run") : null,
-        h("button", { class: "small danger", onclick: () => cancelPr(job.repo, job.number) }, "Cancel"))),
+        held ? null : h("button", { class: "small danger", onclick: () => cancelPr(job.repo, job.number) }, "Cancel"))),
     h("h2", { class: "now-title" }, job.title || `${job.repo}#${job.number}`),
     h("div", { class: "muted small" },
       external(prUrl(job.repo, job.number), `${job.repo}#${job.number}`), " · head ",
@@ -895,15 +929,16 @@ function runningPicker(jobs, selected) {
     renderRunning();
   };
   return h("div", { class: "now-picker" },
-    h("div", { class: "panel-head" }, h("h2", {}, "Now running ", h("span", { class: "muted" }, `${jobs.length} / ${state.status.maxParallelRuns}`))),
+    h("div", { class: "panel-head" }, h("h2", {}, "Now running ", h("span", { class: "muted" }, `${state.status.running.length} / ${state.status.maxParallelRuns}`))),
     h("div", { class: "tabs", role: "tablist", "aria-label": "Running pull requests" }, jobs.map((j) => {
       const run = j.runId ? state.runs[j.runId] : null;
       const active = run && run.stages.find((s) => s.state === "running");
       const on = j === selected;
+      const held = isHeld(j) && run;
       return h("button", { type: "button", role: "tab", "aria-selected": on ? "true" : "false", class: `tab now-tab${on ? " active" : ""}`, title: j.title || `${j.repo}#${j.number}`, onclick: () => pick(j) },
-        dot("running"),
+        dot(held ? run.status : "running"),
         h("span", {}, jobName(j)),
-        h("span", { class: "muted" }, run ? `${active ? `${active.name} · ` : ""}${duration(run.startedAt)}` : "preparing"));
+        h("span", { class: "muted" }, held ? label(run.status) : run ? `${active ? `${active.name} · ` : ""}${duration(run.startedAt)}` : "preparing"));
     })));
 }
 
@@ -1109,7 +1144,8 @@ function databasesLane(run, pct, t0, onSelect, selected) {
       ? bar("success", pct(d.dropStartedAt - t0), pct(end - t0), "✓", "dropped", "Dropped")
       : bar("running", pct(d.dropStartedAt - t0), pct(end - t0), null, "dropping"));
   } else if (run.status === "running" && d.state === "success") {
-    bars.push(h("span", { class: "bar pending end", style: { right: "0", width: "64px" }, title: "Dropped after the last stage" }, h("span", { class: "bar-text" }, "drop")));
+    // In the slot the timeline keeps for it after now (DROP_SLOT).
+    bars.push(h("span", { class: "bar pending end", style: { left: pct(Date.now() - t0), right: "0" }, title: "Dropped after the last stage" }, h("span", { class: "bar-text" }, "drop")));
   }
   const pick = () => onSelect("job");
   return [
@@ -1119,11 +1155,22 @@ function databasesLane(run, pct, t0, onSelect, selected) {
   ];
 }
 
+/** The share of the time axis kept at its end for dropping the run's databases. */
+const DROP_SLOT = 0.08;
+
 /** The stages of a run on one time axis: async stages overlap, a sync stage starts after the ones above it. */
 function timeline(run, onSelect, selected) {
   const t0 = run.startedAt;
-  const end = run.finishedAt || Date.now();
-  const total = Math.max(60000, end - t0);
+  const d = run.databases;
+  // The databases are dropped after the run finished: until they are, the timeline goes on to now.
+  const drops = d && (d.dropStartedAt || (run.status === "running" && d.state === "success"));
+  const dropping = drops && !d.dropFinishedAt;
+  const end = dropping || !run.finishedAt ? Date.now() : Math.max(run.finishedAt, (d && d.dropFinishedAt) || 0);
+  // The drop comes last: the stages end before the last DROP_SLOT of the axis, the drop takes it.
+  const stagesEnd = d && d.dropStartedAt ? d.dropStartedAt : end;
+  const total = drops
+    ? Math.max(60000 / (1 - DROP_SLOT), (stagesEnd - t0) / (1 - DROP_SLOT), end - t0)
+    : Math.max(60000, end - t0);
   const pct = (ms) => `${Math.max(0, Math.min(100, (ms / total) * 100))}%`;
   const axis = [0, 1, 2, 3, 4].map((i) => h("span", {}, i === 0 ? "0s" : duration(t0, t0 + (total * i) / 4)));
   const dbLane = run.databases ? databasesLane(run, pct, t0, onSelect, selected) : [];
@@ -2203,7 +2250,7 @@ function renderRepo(main, name) {
 
 // ---------- settings ----------
 
-/** Where the Claude Code plugin is published: the GitHub repository that is its marketplace. */
+/** Where the Claude Code and Codex plugins are published: the GitHub repository that is their marketplace. */
 const PLUGIN_MARKETPLACE = "Hakuhonoo/reviewbot";
 
 /** Placeholder address of a kind: its preset, or an example for one that needs its own. */
@@ -2528,7 +2575,7 @@ async function renderSettings(main) {
         databasesSection(),
         h("section", { class: "panel", id: "s-system" },
           h("h2", {}, "System"),
-          setting("Catch-up scan", "While webhooks are down, look for new pushes every N minutes. 0 turns it off.",
+          setting("Catch-up scan", "Every N minutes, look for pushes no webhook delivered: a forwarder may be down, and GitHub does not resend a delivery that failed. 0 turns it off.",
             [bind("fallbackPollMinutes", h("input", { type: "number", min: "0", value: s.fallbackPollMinutes, class: "w-num", "aria-label": "Catch-up scan minutes" }), (i) => Number(i.value)), h("span", { class: "muted" }, "min")]),
           setting("Runs kept in history", "Older runs and their logs are deleted.",
             bind("historyLimit", h("input", { type: "number", min: "10", value: s.historyLimit, class: "w-num", "aria-label": "Runs kept in history" }), (i) => Number(i.value))),
@@ -2538,7 +2585,7 @@ async function renderSettings(main) {
         h("section", { class: "panel", id: "s-mcp" },
           h("h2", {}, "MCP tokens"),
           h("p", { class: "muted small" }, "AI agents administer ReviewBot through the MCP endpoint ", h("code", {}, `${origin}/mcp`),
-            " (Streamable HTTP) with a bearer token. A token can do everything this UI can; it is shown once. For Claude Code there is a plugin: it connects this server and adds a skill that knows how to use it. Create a token to get its install command, with the address and the token filled in."),
+            " (Streamable HTTP) with a bearer token. A token can do everything this UI can; it is shown once. For Claude Code and Codex there is a plugin with a skill that knows how to use this server. Create a token to get the install commands, with the address and the token filled in."),
           h("form", {
             class: "row token-form",
             onsubmit: async (e) => {
@@ -2548,6 +2595,9 @@ async function renderSettings(main) {
               // One command sets up everything: the plugin (server and skill) with this address and token.
               const install = `claude plugin install reviewbot --marketplace ${PLUGIN_MARKETPLACE} --config "reviewbot_url=${origin}" --config "reviewbot_token=${res.token}"`;
               const command = `claude mcp add --transport http reviewbot ${origin}/mcp --header "Authorization: Bearer ${res.token}"`;
+              // Codex plugins cannot ask for an address, so the plugin brings the skill and the server is added on its own; the token stays in the environment, not in config.toml.
+              const codexPlugin = `codex plugin marketplace add ${PLUGIN_MARKETPLACE} && codex plugin add reviewbot@reviewbot`;
+              const codexServer = `codex mcp add reviewbot --url ${origin}/mcp --bearer-token-env-var REVIEWBOT_TOKEN`;
               const row = (text) => h("div", { class: "secret-row" }, h("div", { class: "secret" }, text), copyButton(text));
               tokenName.value = "";
               created.replaceChildren(h("div", { class: "created" },
@@ -2555,6 +2605,17 @@ async function renderSettings(main) {
                 row(install),
                 h("div", { class: "small" }, "The token is kept in your system's credential store. Updates: ", h("code", {}, "claude plugin update reviewbot@reviewbot"),
                   ", or turn on auto-update under ", h("code", {}, "/plugin"), " → Marketplaces (it is off for this marketplace)."),
+                h("details", { class: "small" },
+                  h("summary", {}, "Codex"),
+                  h("div", { class: "small" }, "Install the plugin (the ReviewBot skill):"),
+                  row(codexPlugin),
+                  h("div", { class: "small" }, "Connect this server. Codex reads the token from the environment variable ", h("code", {}, "REVIEWBOT_TOKEN"), ":"),
+                  row(codexServer),
+                  h("div", { class: "small" }, "Set the variable, then restart Codex. Windows:"),
+                  row(`setx REVIEWBOT_TOKEN ${res.token}`),
+                  h("div", { class: "small" }, "macOS and Linux (add it to your shell profile):"),
+                  row(`export REVIEWBOT_TOKEN=${res.token}`),
+                  h("div", { class: "small" }, "Updates: ", h("code", {}, "codex plugin marketplace upgrade reviewbot && codex plugin add reviewbot@reviewbot"), ".")),
                 h("details", { class: "small" },
                   h("summary", {}, "The token alone, and other MCP clients"),
                   h("div", { class: "small" }, "The token:"),

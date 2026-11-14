@@ -64,6 +64,17 @@ export class Admin {
     return { ...run, logs: this.runs.logStreams(id) };
   }
 
+  /** The run once it is no longer `running`, or as it is after `seconds`. */
+  async waitForRun(id: string, seconds: number, pollMs = 2000) {
+    const until = Date.now() + seconds * 1000;
+    let run = this.getRun(id);
+    while (run.status === "running" && Date.now() < until) {
+      await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, Math.max(until - Date.now(), 0))));
+      run = this.getRun(id);
+    }
+    return run;
+  }
+
   getLog(id: string, stream: string, bytes = 64 * 1024) {
     if (!this.runs.get(id)) throw new Error(`No run ${id}`);
     return this.runs.readLog(id, stream, Math.min(Math.max(bytes, 1024), 5 * 1024 * 1024));

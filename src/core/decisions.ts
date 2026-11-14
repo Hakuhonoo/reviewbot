@@ -143,3 +143,12 @@ export function gateChecks(input: MergeInput) {
 export function needsRun(statuses: ReadonlyMap<string, string>, stageIds: readonly string[]): boolean {
   return stageIds.some((id) => !["success", "failure"].includes(statuses.get(statusContext(id)) ?? ""));
 }
+
+/**
+ * Whether no stage has any status on a head. Queuing a head posts "Queued" and every run starts with
+ * "pending", so unless its event is still on its way or that post failed, nothing queued it. A head
+ * with an `error` is not one: it is retried at start, not by every scan.
+ */
+export function neverSeen(statuses: ReadonlyMap<string, string>, stageIds: readonly string[]): boolean {
+  return stageIds.length > 0 && stageIds.every((id) => !statuses.has(statusContext(id)));
+}

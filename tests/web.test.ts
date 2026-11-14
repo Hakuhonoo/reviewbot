@@ -17,6 +17,7 @@ import { RunStore } from "../src/core/runs.js";
 import { loadEnv } from "../src/env.js";
 import { LoginLimiter, PasswordStore, Sessions } from "../src/web/auth.js";
 import { startWebServer } from "../src/web/server.js";
+import { PARTIAL_NOTICE } from "../src/web/mcp.js";
 import { TokenStore } from "../src/web/tokens.js";
 import { EventEmitter } from "node:events";
 
@@ -165,13 +166,14 @@ describe("HTTP server", () => {
   let close: () => void;
   let tokens: TokenStore;
   let configFile = "";
+  let runs: RunStore;
 
   beforeAll(async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "rb-web-"));
     configFile = path.join(dir, "config.json");
     writeFileSync(configFile, JSON.stringify({ repos: [{ repo: "acme/app" }] }));
     const config = new ConfigStore(configFile);
-    const runs = new RunStore(path.join(dir, "runs"), path.join(dir, "logs"));
+    runs = new RunStore(path.join(dir, "runs"), path.join(dir, "logs"));
     const bot = Object.assign(new EventEmitter(), {
       status: () => ({ version: "test", paused: false, maxParallelRuns: 5, running: [], waiting: [], forwarders: [] }),
       rerun: async (repo: string, n: number) => `queued ${repo}#${n}`,
@@ -303,6 +305,30 @@ describe("HTTP server", () => {
     expect(listed.map((k) => k.kind)).toEqual(expect.arrayContaining(["test-api", "test-local"]));
     const rerun = await client.callTool({ name: "rerun_pr", arguments: { repo: "acme/app", number: 4 } });
     expect(JSON.stringify(rerun.content)).toContain("queued acme/app#4");
+    await client.close();
+  });
+
+  it("MCP marks a running run as partial and waits for it to finish", async () => {
+    const { token } = tokens.create("wait");
+    const client = new Client({ name: "test", version: "1" });
+    await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
+    const run = { id: "live", repo: "acme/app", number: 7, sha: "abc", reason: "test", queuedAt: Date.now(), startedAt: Date.now(), status: "running" as const, outcome: "", stages: [] };
+    runs.save(run);
+    runs.appendLog("live", "unit", "FAIL first test\n");
+    const text = (r: unknown) => JSON.parse(((r as { content: { text: string }[] }).content)[0].text) as Record<string, unknown>;
+
+    // While it runs, what an agent reads says it is partial, so it does not start fixing the first error.
+    expect(text(await client.callTool({ name: "get_run_log", arguments: { run_id: "live", stream: "unit" } })).partial).toBe(PARTIAL_NOTICE);
+    expect(text(await client.callTool({ name: "get_run", arguments: { run_id: "live" } })).partial).toBe(PARTIAL_NOTICE);
+    const waiting = text(await client.callTool({ name: "wait_for_run", arguments: { run_id: "live", seconds: 1 } }));
+    expect(waiting).toMatchObject({ finished: false, status: "running", partial: PARTIAL_NOTICE });
+
+    // Once it has finished, the result is the run's, without the notice.
+    setTimeout(() => runs.save({ ...run, status: "failed", finishedAt: Date.now() }), 300);
+    const done = text(await client.callTool({ name: "wait_for_run", arguments: { run_id: "live", seconds: 10 } }));
+    expect(done).toMatchObject({ finished: true, status: "failed" });
+    expect(done.partial).toBeUndefined();
+    expect(text(await client.callTool({ name: "get_run_log", arguments: { run_id: "live", stream: "unit" } })).partial).toBeUndefined();
     await client.close();
   });
 });

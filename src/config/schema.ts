@@ -236,7 +236,7 @@ export const settingsSchema = z.object({
    * batches take none of it. An estimate, not a limit: nothing caps the processes.
    */
   reviewMemoryBudgetMb: z.number().int().min(256).max(262_144).default(4096),
-  /** Catch-up scans while a webhook forwarder is down; 0 turns them off. */
+  /** Catch-up scans of every repository, for events no forwarder delivered; 0 turns them off. */
   fallbackPollMinutes: z.number().int().min(0).max(24 * 60).default(15),
   /** Runs kept in the history (older runs and their logs are deleted). */
   historyLimit: z.number().int().min(10).max(10_000).default(500),

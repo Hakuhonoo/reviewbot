@@ -134,6 +134,53 @@ describe("job execution", () => {
     expect(t.merged).toEqual([]);
   });
 
+  it("stops what each stage left running when it ends, and what the run left at its end, before its databases go", async () => {
+    const t = setup({ checks: failWith("Lint failed (exit 1)"), review: gate().behavior, e2e: pass });
+    const calls: string[] = [];
+    const tags: Record<string, string | undefined> = {};
+    const runner = t.deps.stageRunner!;
+    t.deps.stageRunner = (ctx, stage) => {
+      tags[stage.id] = ctx.processTag;
+      return runner(ctx, stage);
+    };
+    t.deps.processes = {
+      stopTagged: async (prefix) => {
+        calls.push(prefix);
+        return prefix.endsWith(":review") ? [{ pid: 42, uid: 1500, starttime: "1", command: "next-server (v15.5.28) SECRET-VALUE", tag: prefix }] : [];
+      },
+      stopAll: async () => [],
+      busyPorts: async (ports) => {
+        calls.push(`ports ${ports[0]}-${ports.at(-1)}`);
+        return [];
+      },
+    };
+    const job = { ...t.job, slot: 1 };
+    const run = await executeJob(t.deps, repo(FLOW, { incrementalRetries: false }), settings({ onFailure: "cancel" }), job, new AbortController().signal);
+    expect(run.status).toBe("failed");
+    expect(tags).toEqual({ checks: `1:${run.id}:checks`, review: `1:${run.id}:review` });
+    // The slot first (an earlier run's leftovers), its ports, each stage as it ends (the cancelled one too), the run last.
+    expect(calls).toEqual(["1:", "ports 30010-30019", `1:${run.id}:checks`, `1:${run.id}:review`, `1:${run.id}:`]);
+    expect(t.runs.readLog(run.id, "review", 64 * 1024).text).toContain("stopped 1 process left running: 42 (next-server (v15.5.28) [redacted]");
+  });
+
+  it("a slot port still in use after the leftovers were stopped: an error naming the port and its process, no stage runs", async () => {
+    const t = setup({ checks: pass, review: pass, e2e: pass });
+    t.deps.processes = {
+      stopTagged: async () => [],
+      stopAll: async () => [],
+      busyPorts: async () => [{ port: 30001, pid: 10438, command: "next-server --token SECRET-VALUE" }],
+    };
+    const run = await executeJob(t.deps, repo(FLOW), settings(), t.job, new AbortController().signal);
+    expect(t.started).toEqual([]);
+    expect(run.status).toBe("error");
+    // The command line only in the job log, redacted; the outcome (posted to GitHub) has the port and pid.
+    expect(run.outcome).toBe("port 30001 (pid 10438) of slot 0 still in use by a process that is not this run's; stop it and check again");
+    const jobText = t.runs.readLog(run.id, "job", 64 * 1024).text;
+    expect(jobText).toContain("port 30001 is held by pid 10438: next-server --token [redacted]");
+    expect(jobText).not.toContain("SECRET-VALUE");
+    expect(t.merged).toEqual([]);
+  });
+
   it("cancels running stages after the first failure and never starts the rest (onFailure: cancel, no incremental retries)", async () => {
     const review = gate();
     const t = setup({ checks: failWith("Lint failed (exit 1)"), "review": review.behavior, e2e: pass });

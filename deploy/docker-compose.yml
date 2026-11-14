@@ -25,9 +25,12 @@ services:
       - reviewbot-updater:/updater
     networks:
       - reviewbot
-    # Leaves room for the developer's own stack while a check runs.
-    cpus: "4"
-    mem_limit: 10g
+    # Leaves room for the developer's own stack while a check runs: a hard cap (cpus, mem_limit) and a
+    # low CPU weight (cpu_shares; Docker's default is 1024), so checks get spare CPU but yield it to the
+    # other containers when they are busy. Override in a .env next to this file (README, "Resources").
+    cpus: "${REVIEWBOT_CPUS:-4}"
+    cpu_shares: ${REVIEWBOT_CPU_SHARES:-256}
+    mem_limit: ${REVIEWBOT_MEMORY:-10g}
 
   # Self-update: the same image, running `reviewbot updater`. It pulls the image every few minutes
   # and, when it changed, replaces the reviewbot container with a copy on the new image once it is

@@ -5,7 +5,7 @@ import { activeStages, type Config, type RepoConfig } from "../config/schema.js"
 import type { ConfigStore } from "../config/store.js";
 import type { Env } from "../env.js";
 import { errorMessage, log, shortSha } from "../util.js";
-import { isEligiblePullRequest, needsRun, statusContext, type PullRequestSummary } from "./decisions.js";
+import { isEligiblePullRequest, needsRun, neverSeen, statusContext, type PullRequestSummary } from "./decisions.js";
 import { executeJob, type AbortReason, type ExecutorDeps } from "./executor.js";
 import { getPullRequest, getStatuses, listOpenPullRequests, setStatus } from "./github.js";
 import { JobQueue, jobKey, type Job } from "./queue.js";
@@ -29,10 +29,17 @@ export type SpawnForwarder = (args: string[]) => ChildProcess;
 
 const spawnGh: SpawnForwarder = (args) => spawn("gh", args, { stdio: ["ignore", "pipe", "pipe"] });
 
+/** How long an event may still be on its way before a head nobody heard of counts as missed. */
+export const MISSED_EVENT_GRACE_MS = 2 * 60_000;
+/** The heads remembered as queued; the oldest are forgotten first. */
+const HEARD_LIMIT = 10_000;
+
+const headKey = (pr: { repo: string; number: number; headSha: string }) => `${jobKey(pr)}@${pr.headSha}`;
+
 /**
  * ReviewBot's runtime: one queue for every configured repository, `gh webhook forward` per
  * repository (events arrive over an outgoing connection, no public address needed), catch-up scans
- * at start, after a forwarder restart and periodically while a forwarder is down.
+ * at start, after a forwarder restart and periodically for every repository.
  */
 export class Bot extends EventEmitter {
   readonly queue: JobQueue;
@@ -41,6 +48,8 @@ export class Bot extends EventEmitter {
   private readonly runIds = new Map<string, string>();
   private readonly forwarders = new Map<string, Forwarder>();
   private readonly meta = new Map<string, { title?: string; author?: string }>();
+  /** Heads queued since start (headKey): a scan never counts them as missed, even without a status. */
+  private readonly heard = new Set<string>();
   private stopping = false;
   private fallbackTimer: NodeJS.Timeout | null = null;
 
@@ -71,14 +80,32 @@ export class Bot extends EventEmitter {
   start(): void {
     this.reconcileForwarders();
     void this.catchUp("startup");
-    // Every minute: repositories whose forwarder is down get a scan every fallbackPollMinutes.
-    this.fallbackTimer = setInterval(() => {
-      const minutes = this.config.get().settings.fallbackPollMinutes;
-      if (!minutes) return;
-      for (const f of this.forwarders.values()) {
-        if (!f.up && Date.now() - f.lastScan >= minutes * 60_000) void this.catchUpRepo(f.repo, "fallback scan");
+    // Every minute: each repository gets a scan every fallbackPollMinutes.
+    this.fallbackTimer = setInterval(() => this.fallbackScans(), 60_000);
+  }
+
+  /**
+   * A forwarder that is down gets a full scan. One that is up can still lose a delivery: GitHub's
+   * relay can answer 404 while `gh webhook forward` stays connected, and GitHub never resends it.
+   * Its scan queues only the pushes whose event never arrived, and reconnects a forwarder that lost one.
+   */
+  private fallbackScans(): void {
+    const minutes = this.config.get().settings.fallbackPollMinutes;
+    if (!minutes) return;
+    for (const f of this.forwarders.values()) {
+      if (Date.now() - f.lastScan < minutes * 60_000) continue;
+      if (!f.up) {
+        void this.catchUpRepo(f.repo, "fallback scan");
+        continue;
       }
-    }, 60_000);
+      const child = f.child;
+      void this.missedEvents(f.repo).then((queued) => {
+        if (!queued || !child || f.child !== child) return;
+        log(`forwarder ${f.repo} did not deliver ${queued} event${queued > 1 ? "s" : ""}; reconnecting it`);
+        // Its exit restarts it, with a scan now and another once it forwards again.
+        child.kill("SIGINT");
+      });
+    }
   }
 
   async shutdown(): Promise<void> {
@@ -116,6 +143,8 @@ export class Bot extends EventEmitter {
   private enqueue(repo: RepoConfig, pr: PullRequestSummary, why: string): boolean {
     const key = jobKey({ repo: repo.repo, number: pr.number });
     this.meta.set(key, { title: pr.title, author: pr.author });
+    this.heard.add(headKey(pr));
+    if (this.heard.size > HEARD_LIMIT) this.heard.delete(this.heard.values().next().value!);
     const queued = this.queue.enqueue({ repo: repo.repo, number: pr.number, sha: pr.headSha, reason: why });
     if (!queued) return false;
     // A newer commit of a pull request in work: stop that run now.
@@ -206,6 +235,40 @@ export class Bot extends EventEmitter {
     } catch (error) {
       log(`catch-up of ${repo.repo} failed: ${errorMessage(error)}`);
     }
+  }
+
+  /**
+   * The scan of a repository whose forwarder is up: queues the heads that have no status and that
+   * nothing queued since start, and still so after MISSED_EVENT_GRACE_MS (an event can be on its
+   * way). Returns how many it queued.
+   */
+  private async missedEvents(repoName: string): Promise<number> {
+    const f = this.forwarders.get(repoName.toLowerCase());
+    if (f) f.lastScan = Date.now();
+    const repo = this.config.repo(repoName);
+    if (!repo?.enabled) return 0;
+    try {
+      const first = new Set((await this.unheardHeads(repo)).map(headKey));
+      if (!first.size) return 0;
+      await new Promise((resolve) => setTimeout(resolve, MISSED_EVENT_GRACE_MS));
+      if (this.stopping) return 0;
+      let queued = 0;
+      for (const pr of await this.unheardHeads(repo)) if (first.has(headKey(pr)) && this.enqueue(repo, pr, "missed webhook")) queued++;
+      return queued;
+    } catch (error) {
+      log(`scan of ${repo.repo} for missed events failed: ${errorMessage(error)}`);
+      return 0;
+    }
+  }
+
+  private async unheardHeads(repo: RepoConfig): Promise<PullRequestSummary[]> {
+    const stageIds = activeStages(repo).map((s) => s.id);
+    const heads: PullRequestSummary[] = [];
+    for (const pr of await listOpenPullRequests(repo.repo)) {
+      if (!isEligiblePullRequest(pr, repo.repo, repo.baseBranch) || this.heard.has(headKey(pr))) continue;
+      if (neverSeen(await getStatuses(repo.repo, pr.headSha), stageIds)) heads.push(pr);
+    }
+    return heads;
   }
 
   /** One forwarder per enabled repository; started and stopped as the configuration changes. */

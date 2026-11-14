@@ -1,0 +1,12 @@
+{
+  "name": "reviewbot",
+  "interface": { "displayName": "ReviewBot" },
+  "plugins": [
+    {
+      "name": "reviewbot",
+      "source": { "source": "local", "path": "./plugins/reviewbot" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_USE" },
+      "category": "Developer Tools"
+    }
+  ]
+}
