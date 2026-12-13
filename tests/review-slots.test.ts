@@ -32,6 +32,31 @@ describe("the review memory budget", () => {
     expect(slots.usage().usedMb).toBe(500);
   });
 
+  it("tryAcquire takes the place at once when it fits and nothing waits before it, else takes nothing", async () => {
+    const slots = new ReviewSlots(() => null);
+    const first = slots.tryAcquire("r1", { memoryMb: 600, budgetMb: 1000, maxBatches: 10 });
+    expect(first).toBeTypeOf("function");
+    expect(slots.tryAcquire("r1", { memoryMb: 600, budgetMb: 1000, maxBatches: 10 })).toBeNull();
+    expect(slots.usage()).toEqual({ batches: 1, usedMb: 600, runs: 1, waiting: 0 });
+    // One that waits keeps its turn: a small one that would fit does not jump it.
+    const started: string[] = [];
+    void ask(slots, started, "r2", "waits", 600, 1000);
+    await tick();
+    expect(slots.tryAcquire("r3", { memoryMb: 100, budgetMb: 1000, maxBatches: 10 })).toBeNull();
+    first!();
+    await tick();
+    expect(started).toEqual(["waits"]);
+  });
+
+  it("calls onWait once when the batch does not fit at once, and not when it does", async () => {
+    const slots = new ReviewSlots(() => null);
+    const waits: string[] = [];
+    await slots.acquire("r1", { memoryMb: 800, budgetMb: 1000, maxBatches: 10 }, undefined, () => waits.push("a"));
+    void slots.acquire("r1", { memoryMb: 800, budgetMb: 1000, maxBatches: 10 }, undefined, () => waits.push("b"));
+    await tick();
+    expect(waits).toEqual(["b"]);
+  });
+
   it("a batch larger than the whole budget still runs, alone", async () => {
     const slots = new ReviewSlots(() => null);
     const started: string[] = [];
@@ -156,5 +181,21 @@ describe("the parallel batch limit", () => {
     await ask(slots, started, "r2", "api-1", 0, 1000);
     await ask(slots, started, "r2", "api-2", 0, 1000);
     expect(started).toEqual(["tool", "api-1", "api-2"]);
+  });
+});
+
+describe("holding new stages back", () => {
+  it("while less memory is being applied nothing new starts, not even with nothing running; then the waiting ones start", async () => {
+    const slots = new ReviewSlots(() => null, 10);
+    let hold = true;
+    slots.setHold(() => hold);
+    const started: string[] = [];
+    void ask(slots, started, "r1", "first", 0, 4096);
+    await tick();
+    expect(started).toEqual([]);
+    expect(slots.tryAcquire("r2", { memoryMb: 0, budgetMb: 4096, maxBatches: 10 })).toBeNull();
+    hold = false;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(started).toEqual(["first"]);
   });
 });

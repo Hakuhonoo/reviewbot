@@ -6,17 +6,22 @@ import { providerKinds, providerModule } from "./ai/registry.js";
 import {
   aiProviderSchema,
   concurrencyRisks,
+  pruneSharing,
+  sharingReport,
   formatZodError,
   repoSchema,
   settingsSchema,
   stageProblems,
   stageSchema,
+  groupStages,
   type AiProvider,
   type Config,
   type RepoConfig,
   type Settings,
   type Stage,
+  withProviderOrder,
 } from "./config/schema.js";
+import { providerCooldowns } from "./core/provider-cooldowns.js";
 import type { ConfigStore } from "./config/store.js";
 import type { Bot } from "./core/bot.js";
 import type { RunFilter, RunFilterStatus, RunStore } from "./core/runs.js";
@@ -25,6 +30,16 @@ import type { DatabaseServers } from "./core/databases.js";
 import { detectDatabases } from "./core/detect.js";
 import { readRepoFile } from "./core/github.js";
 import { DATABASE_KINDS, databaseSchema, type DatabaseKind } from "./config/schema.js";
+import type { HelperStore } from "./helpers/store.js";
+import { reviewbotInstaller } from "./helpers/install.js";
+import { peerCertificate, sameFingerprint } from "./helpers/tls.js";
+import { decodeHelperKey, encodeHelperKey, type HelperKey } from "./helpers/mode.js";
+import type { HelperRuntimeStatus } from "./helpers/agent.js";
+import { stageSlots } from "./core/stage-slots.js";
+import { containerCpus, containerLimitMb, stageBudgetMb, stageKey } from "./core/stage-stats.js";
+import type { LimitsWriter } from "./updater/limits.js";
+import { cpus as machineCpus, totalmem } from "node:os";
+import { shardStats } from "./core/shard-stats.js";
 
 export const RUN_FILTER_STATUSES: readonly RunFilterStatus[] = ["running", "merged", "passed", "failed", "error", "cancelled", "superseded", "stale", "conflict", "requeued", "not_reviewed"];
 
@@ -51,6 +66,11 @@ export class Admin {
   /** `total` counts the runs that match the filter (without limit and offset). */
   listRuns(filter: RunFilter = {}) {
     return { total: this.runs.count(filter), runs: this.runs.list(filter) };
+  }
+
+  /** The numbered checks of a pull request, oldest first, without their stages and findings. */
+  prAttempts(repo: string, number: number) {
+    return { attempts: this.runs.attempts(repo, number) };
   }
 
   /** Runs by status over the last `hours`. */
@@ -88,9 +108,14 @@ export class Admin {
     return this.bot.cancel(repo, number);
   }
 
+  /** Moves a waiting pull request to `position` in the queue (1 = the next to start). */
+  move(repo: string, number: number, position: number) {
+    return this.bot.move(repo, number, position);
+  }
+
   getConfig(): Config & { risks: Record<string, string[]> } {
     const config = this.config.get();
-    return { ...config, risks: Object.fromEntries(config.repos.map((r) => [r.repo, concurrencyRisks(r.stages, r.databases)])) };
+    return { ...config, risks: Object.fromEntries(config.repos.map((r) => [r.repo, concurrencyRisks(r.stages, r.databases, r.acknowledgedSharing)])) };
   }
 
   getSettings(): Settings {
@@ -98,15 +123,19 @@ export class Admin {
   }
 
   updateSettings(input: unknown): Settings {
-    // `updates` and `databases` are merged too: sending only `{ updates: { enabled: false } }` keeps
-    // their other fields.
+    // `updates`, `databases`, `helpers` and `containerLimits` are merged too: sending only
+    // `{ updates: { enabled: false } }` keeps their other fields.
     const now = this.config.get().settings;
     const sentUpdates = isObject(input) && isObject(input.updates) ? input.updates : null;
     let patch = sentUpdates && isObject(input) ? { ...input, updates: { ...now.updates, ...sentUpdates } } : input;
+    if (isObject(patch) && isObject(patch.helpers)) patch = { ...patch, helpers: { ...now.helpers, ...patch.helpers } };
+    if (isObject(patch) && isObject(patch.containerLimits)) patch = { ...patch, containerLimits: { ...now.containerLimits, ...patch.containerLimits } };
     if (isObject(patch) && isObject(patch.databases)) {
       const sent = patch.databases;
       patch = { ...patch, databases: Object.fromEntries(Object.entries(now.databases).map(([kind, server]) => [kind, isObject(sent[kind]) ? { ...server, ...sent[kind] } : server])) };
     }
+    // Older clients send `defaultAiProvider`: it becomes the review order.
+    patch = withProviderOrder(patch);
     const parsed = parse(settingsSchema.partial(), patch);
     const before = this.config.get().settings.aiProviders;
     if (parsed.aiProviders) requireInstalledKinds(before, parsed.aiProviders);
@@ -121,6 +150,195 @@ export class Admin {
   /** The self-updater: what runs, what is available, its settings and log. */
   getUpdater() {
     return this.updater.state();
+  }
+
+  // ---------- helpers (src/helpers/) ----------
+
+  /** The paired helpers and their port; null when the helper port did not start (then helpers are off). */
+  helperStore: HelperStore | null = null;
+  private helperPort: { fingerprint: string; port: number; publicPort?: number; version: string; image: string } | null = null;
+
+  private limits: LimitsWriter | null = null;
+  /** Applies settings.containerLimits through the updater (src/updater/limits.ts); without it they are only kept. */
+  attachLimits(limits: LimitsWriter): void {
+    this.limits = limits;
+  }
+
+  attachHelpers(store: HelperStore, port: { fingerprint: string; port: number; publicPort?: number; version: string; image: string }): void {
+    this.helperStore = store;
+    this.helperPort = port;
+  }
+
+  /** The helper port could not open: helpers are not available (no address or fingerprint is handed out). */
+  detachHelpers(): void {
+    this.helperStore = null;
+    this.helperPort = null;
+  }
+
+  // ---------- helper mode: this ReviewBot works as a helper of another one (src/helpers/mode.ts) ----------
+
+  private helperRuntime: { status: () => HelperRuntimeStatus; leave: () => void } | null = null;
+  private helperModeSwitch: { enter: (key: HelperKey) => Promise<void> } | null = null;
+
+  /** Set in helper mode: what the helper does, and leaving it. */
+  attachHelperMode(runtime: { status: () => HelperRuntimeStatus; leave: () => void }): void {
+    this.helperRuntime = runtime;
+  }
+
+  /** Set when not in helper mode: entering it (checks the main ReviewBot first, then restarts). */
+  allowHelperMode(entry: { enter: (key: HelperKey) => Promise<void> }): void {
+    this.helperModeSwitch = entry;
+  }
+
+  /** Whether this ReviewBot works as a helper, and how it is doing. */
+  helperMode(): ({ on: true } & HelperRuntimeStatus) | { on: false; repos: number } {
+    if (this.helperRuntime) return { on: true, ...this.helperRuntime.status() };
+    return { on: false, repos: this.config.get().repos.length };
+  }
+
+  /** The helper status for /healthz (busy while it runs a stage); null when not a helper. */
+  helperModeStatus(): HelperRuntimeStatus | null {
+    return this.helperRuntime?.status() ?? null;
+  }
+
+  async enterHelperMode(input: unknown): Promise<{ ok: true; restarting: true; server: string }> {
+    if (this.helperRuntime) throw new Error("This ReviewBot works as a helper already: stop that first");
+    if (!this.helperModeSwitch) throw new Error("Helper mode is not available here");
+    if (!isObject(input) || typeof input.key !== "string") throw new Error("Send {key}: the helper key from the main ReviewBot (Helpers → Add helper)");
+    const key = decodeHelperKey(input.key);
+    if (this.helperPort && key.fingerprint === this.helperPort.fingerprint) throw new Error("This is a key of this ReviewBot itself: paste it on the helper computer, not here");
+    await this.helperModeSwitch.enter(key);
+    return { ok: true, restarting: true, server: key.server };
+  }
+
+  leaveHelperMode(): { ok: true; restarting: true } {
+    if (!this.helperRuntime) throw new Error("This ReviewBot does not work as a helper");
+    this.helperRuntime.leave();
+    return { ok: true, restarting: true };
+  }
+
+  private requireHelpers() {
+    if (!this.helperStore || !this.helperPort) throw new Error("Helpers are not available: the helper port did not start (see the ReviewBot log), or REVIEWBOT_HELPER_PORT is 0");
+    return { store: this.helperStore, port: this.helperPort };
+  }
+
+  listHelpers() {
+    const s = this.config.get().settings;
+    const usage = stageSlots.usage();
+    return {
+      available: !!this.helperStore,
+      enabled: s.helpers.enabled,
+      address: s.helpers.address,
+      fingerprint: this.helperPort?.fingerprint ?? "",
+      port: this.helperPort?.port ?? 0,
+      publicPort: this.helperPort?.publicPort ?? 0,
+      adminKey: s.helpers.adminKey,
+      version: this.helperPort?.version ?? "",
+      image: this.helperPort?.image ?? "",
+      helpers: this.helperStore?.list(this.helperPort?.version ?? "") ?? [],
+      here: {
+        stagesRunning: usage.batches,
+        plannedMb: Math.round(usage.usedMb),
+        budgetMb: stageBudgetMb(s.stageMemoryBudgetMb),
+        maxParallelStages: s.maxParallelStages,
+        // Its own container: the cores and memory it has, what the computer under it has, what the settings ask.
+        cores: containerCpus(),
+        coresInUse: stageSlots.coresInUse(),
+        memoryMb: Math.round(containerLimitMb() ?? totalmem() / (1024 * 1024)),
+        hostCpus: machineCpus().length,
+        hostMemoryMb: Math.round(totalmem() / (1024 * 1024)),
+        limits: s.containerLimits,
+        databaseMemoryMb: s.databases.postgresql.memoryMb,
+        // Applied by the updater: what it last said, and what still waits (less memory while stages run).
+        limitsError: this.limits?.status()?.error ?? "",
+        limitsWaiting: this.limits?.waiting() ?? "",
+        limitsApplied: !!this.limits,
+      },
+    };
+  }
+
+  /**
+   * What a stage split into shards learned so far (src/core/shard-stats.ts), for the stage editor:
+   * its test files and, per place, its speed, setup and sending. Helpers are named; a helper that is
+   * gone shows by its id.
+   */
+  shardLearned(repo: string, stageId: string) {
+    const found = this.config.get().repos.find((r) => r.repo.toLowerCase() === repo.toLowerCase());
+    if (!found) throw new Error(`No repository ${repo}`);
+    const helpers = new Map((this.helperStore?.list(this.helperPort?.version ?? "") ?? []).map((h) => [h.id, h]));
+    const key = stageKey(found.repo, stageId);
+    const learned = shardStats.summary(key);
+    return {
+      ...learned,
+      places: learned.places.map((p) => {
+        const id = p.place.startsWith("helper:") ? p.place.slice("helper:".length) : null;
+        const helper = id === null ? undefined : helpers.get(id);
+        // Its cores now, and the alpha planned with (its own, else here's, else 1).
+        const cores = id === null ? containerCpus() : (helper?.info.cpus ?? null);
+        return { ...p, where: id === null ? "here" : (helper?.name ?? id), helperId: id, cores, plannedAlpha: shardStats.alpha(key, p.place) };
+      }),
+    };
+  }
+
+  /** A one-time pairing code (15 minutes) for a new helper; `external`: it is outside the owner's network. */
+  createHelperCode(input: unknown) {
+    const { store, port } = this.requireHelpers();
+    const external = isObject(input) && input.external === true;
+    const code = store.createCode(external);
+    // The helper key: the code with this ReviewBot's address and certificate, in one line to paste.
+    const address = this.config.get().settings.helpers.address;
+    return { ...code, key: address ? encodeHelperKey({ server: address, fingerprint: port.fingerprint, code: code.code }) : "" };
+  }
+
+  updateHelper(id: string, input: unknown) {
+    const { store } = this.requireHelpers();
+    if (!isObject(input)) throw new Error("Send {name?, paused?, external?, resources?}");
+    return store.update(id, input, this.helperPort?.version ?? "");
+  }
+
+  removeHelper(id: string): { ok: true } {
+    this.requireHelpers().store.remove(id);
+    return { ok: true };
+  }
+
+  /** How the address check reaches an address (tests give their own). */
+  peerCertificate: (host: string, port: number, timeoutMs?: number) => Promise<{ fingerprint: string }> = peerCertificate;
+
+  /**
+   * Whether this ReviewBot's helper port answers at `address` (https://host:port), as a helper would
+   * reach it: a helper key with another computer's address, or a port not yet open to the network,
+   * would leave the helper waiting for nothing. `ok`: this ReviewBot answered; `other`: something else
+   * did; `none`: nothing answered.
+   */
+  async checkHelperAddress(input: unknown): Promise<{ result: "ok" | "other" | "none"; detail: string }> {
+    const { port } = this.requireHelpers();
+    if (!isObject(input) || typeof input.address !== "string") throw new Error("Send {address}");
+    let url: URL;
+    try {
+      url = new URL(input.address);
+    } catch {
+      throw new Error("Not an address: https://<host>:<port>");
+    }
+    if (url.protocol !== "https:") throw new Error("Not an address: https://<host>:<port>");
+    try {
+      const peer = await this.peerCertificate(url.hostname.replace(/^\[|\]$/g, ""), Number(url.port || 443), 4000);
+      return sameFingerprint(peer.fingerprint, port.fingerprint) ? { result: "ok", detail: "" } : { result: "other", detail: "another certificate" };
+    } catch (error) {
+      return { result: "none", detail: (error as Error).message.slice(0, 200) };
+    }
+  }
+
+  /** install-reviewbot.ps1 for a new helper, with its helper key and limits in it. */
+  helperInstallFile(input: unknown): { filename: string; content: string } {
+    const { port } = this.requireHelpers();
+    if (!isObject(input)) throw new Error("Send {code, memoryGb, cpus}");
+    const address = this.config.get().settings.helpers.address;
+    if (!address) throw new Error("Set this ReviewBot's address for helpers first (Helpers → Add helper)");
+    const key = encodeHelperKey({ server: address, fingerprint: port.fingerprint, code: String(input.code ?? "") });
+    // This computer's SSH key, when set: the installer then offers remote debugging at its end.
+    const debugKey = this.config.get().settings.helpers.adminKey || undefined;
+    const content = reviewbotInstaller({ key, debugKey, image: port.image, version: port.version, memoryGb: Number(input.memoryGb ?? 8), cpus: Number(input.cpus ?? 4) });
+    return { filename: "install-reviewbot.ps1", content };
   }
 
   updaterAction(action: string) {
@@ -139,7 +357,8 @@ export class Admin {
       return module?.tools ? reviewMemory.estimate(memoryKey(p.kind, p.model), module.batchMemoryMb ?? DEFAULT_TOOL_BATCH_MEMORY_MB) : null;
     };
     return {
-      defaultProvider: settings.defaultAiProvider,
+      order: settings.aiProviderOrder,
+      cooldowns: providerCooldowns.list(),
       providers: settings.aiProviders.map((p) => ({ ...p, installed: !!providerModule(p.kind), key: this.keys.info(p.id), memory: memory(p) })),
       kinds: providerKinds(),
     };
@@ -188,11 +407,11 @@ export class Admin {
     return removed;
   }
 
-  /** Removes a provider that no stage uses and that is not the default, and its stored key. */
+  /** Removes a provider that no stage uses and that is not in the review order, and its stored key. */
   deleteAiProvider(id: string) {
     const config = this.config.get();
     if (!config.settings.aiProviders.some((p) => p.id === id)) throw new Error(`No AI provider ${id}`);
-    if (config.settings.defaultAiProvider === id) throw new Error(`${id} is the default AI provider; make another one the default first`);
+    if (config.settings.aiProviderOrder.includes(id)) throw new Error(`${id} is in the review order; remove it from the order first`);
     const users = config.repos.flatMap((r) => r.stages.filter((s) => s.kind === "ai-review" && s.provider === id).map((s) => `${r.repo} ${s.id}`));
     if (users.length) throw new Error(`${id} is used by ${users.join(", ")}`);
     this.config.update((c) => {
@@ -202,11 +421,19 @@ export class Admin {
     return this.listAiProviders();
   }
 
-  setDefaultAiProvider(id: string) {
+  /** Sets the review order: the providers review stages without their own try, first to last. */
+  setAiProviderOrder(ids: unknown) {
+    if (!Array.isArray(ids) || !ids.every((id) => typeof id === "string")) throw new Error("order: a list of AI provider ids");
     this.config.update((c) => {
-      c.settings.defaultAiProvider = id;
+      c.settings.aiProviderOrder = [...ids];
     });
     return this.listAiProviders();
+  }
+
+  /** Moves a provider to the front of the review order (adding it if it was not in it). */
+  setDefaultAiProvider(id: string) {
+    const order = this.config.get().settings.aiProviderOrder;
+    return this.setAiProviderOrder([id, ...order.filter((x) => x !== id)]);
   }
 
   /** Stores (or with an empty key, removes) a provider's API key. Write-only: it is never read back. */
@@ -222,14 +449,14 @@ export class Admin {
       enabled: r.enabled,
       baseBranch: r.baseBranch,
       merge: r.merge,
-      stages: r.stages.map((s) => `${s.id} (${s.kind}, ${s.mode}${s.enabled ? "" : ", disabled"})`),
-      risks: concurrencyRisks(r.stages, r.databases),
+      stages: r.stages.map((s) => `${s.id} (${s.kind}, group ${s.group}${s.enabled ? "" : ", disabled"})`),
+      ...sharing(r),
     }));
   }
 
-  getRepo(name: string): RepoConfig & { risks: string[] } {
+  getRepo(name: string): RepoConfig & ReturnType<typeof sharing> {
     const repo = this.requireRepo(name);
-    return { ...repo, risks: concurrencyRisks(repo.stages, repo.databases) };
+    return { ...repo, ...sharing(repo) };
   }
 
   addRepo(input: unknown): RepoConfig {
@@ -247,7 +474,11 @@ export class Admin {
     const current = this.requireRepo(name);
     this.config.update((c) => {
       const index = c.repos.findIndex((r) => r.repo === current.repo);
-      c.repos[index] = { ...c.repos[index], ...sentKeys(parsed, patch) };
+      const sent = sentKeys(parsed, patch);
+      const next = { ...c.repos[index], ...sent };
+      // Stages or databases that went leave the groups that named them (sent groups are checked as they are).
+      if (!("acknowledgedSharing" in sent)) next.acknowledgedSharing = pruneSharing(next);
+      c.repos[index] = next;
     });
     return this.requireRepo(name);
   }
@@ -291,7 +522,7 @@ export class Admin {
 
   listStages(name: string) {
     const repo = this.requireRepo(name);
-    return { stages: repo.stages, risks: concurrencyRisks(repo.stages, repo.databases) };
+    return { stages: repo.stages, ...sharing(repo) };
   }
 
   getStage(name: string, id: string): Stage {
@@ -302,14 +533,17 @@ export class Admin {
 
   /** Adds a stage or replaces the one with the same id; `position` (0-based) moves it. */
   upsertStage(name: string, input: unknown, position?: number) {
-    const stage = parse(stageSchema, input);
+    const input_ = parse(stageSchema, input);
     const current = this.requireRepo(name);
     this.config.update((c) => {
       const repo = c.repos.find((r) => r.repo === current.repo)!;
-      const index = repo.stages.findIndex((s) => s.id === stage.id);
+      const index = repo.stages.findIndex((s) => s.id === input_.id);
+      // A replaced stage that names no group (nor an old mode) stays in its group.
+      const keep = index >= 0 && input_.group === undefined && input_.mode === undefined ? { group: repo.stages[index].group } : {};
       if (index >= 0) repo.stages.splice(index, 1);
       const at = position === undefined ? (index >= 0 ? index : repo.stages.length) : Math.max(0, Math.min(position, repo.stages.length));
-      repo.stages.splice(at, 0, stage);
+      // Without a group it gets one from parseConfig (groupStages): a new one right after the stage before it.
+      repo.stages.splice(at, 0, { ...input_, ...keep } as Stage);
     });
     return this.listStages(name);
   }
@@ -320,15 +554,17 @@ export class Admin {
     this.config.update((c) => {
       const repo = c.repos.find((r) => r.repo === current.repo)!;
       repo.stages = repo.stages.filter((s) => s.id !== id);
+      repo.acknowledgedSharing = pruneSharing(repo);
     });
     return this.listStages(name);
   }
 
   replaceStages(name: string, input: unknown) {
-    const stages = parse(z.array(stageSchema), input);
+    const stages = groupStages(parse(z.array(stageSchema), input));
     const problems = stageProblems(stages);
     if (problems.length) throw new Error(problems.join("; "));
-    return this.updateRepo(name, { stages });
+    this.updateRepo(name, { stages });
+    return this.listStages(name);
   }
 
   private requireRepo(name: string): RepoConfig {
@@ -336,6 +572,15 @@ export class Admin {
     if (!repo) throw new Error(`${name} is not configured`);
     return repo;
   }
+}
+
+/**
+ * A repository's concurrency warnings (`risks`: the pairs nobody acknowledged) and its
+ * acknowledgedSharing groups with the pairs each keeps quiet now (`acknowledged`).
+ */
+function sharing(repo: RepoConfig) {
+  const report = sharingReport(repo.stages, repo.databases, repo.acknowledgedSharing);
+  return { risks: report.risks.map((r) => r.text), acknowledged: report.acknowledged };
 }
 
 /**

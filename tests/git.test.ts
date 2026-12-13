@@ -1,9 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { addWorktree, buildTestMerge, mergeOnBase, removeWorktree, repoDir, withRepoLock } from "../src/core/git.js";
+import { addWorktree, buildTestMerge, changedFilesPath, mergeOnBase, removeWorktree, repoDir, withRepoLock } from "../src/core/git.js";
+import { repoCacheDir } from "../src/core/repo-cache.js";
 import { loadEnv } from "../src/env.js";
 
 const git = (cwd: string, ...args: string[]) =>
@@ -39,7 +40,8 @@ function setup() {
   return { work, origin, env, clone, base, head };
 }
 
-describe("test merge built on the current base", () => {
+// Every test starts many git processes: on a busy Windows machine they take more than the default 5 s.
+describe("test merge built on the current base", { timeout: 30_000 }, () => {
   it("merges the head into the base without a working tree: parents base and head, both changes in", () => {
     const t = setup();
     const moved = commit(t.work, t.base, { "b.txt": "other\n" }, "main moved");
@@ -92,7 +94,7 @@ describe("test merge built on the current base", () => {
   });
 });
 
-describe("git on one clone", () => {
+describe("git on one clone", { timeout: 30_000 }, () => {
   it("runs one operation at a time per clone, in order, and a failure does not block the next", async () => {
     const events: string[] = [];
     const slow = (name: string, ms: number, fail = false) => async () => {
@@ -125,5 +127,87 @@ describe("git on one clone", () => {
     expect(existsSync(path.join(trees[1], "other.txt"))).toBe(true);
     await Promise.all(trees.map((t) => removeWorktree(env, "acme/app", t)));
     expect(trees.some((t) => existsSync(t))).toBe(false);
+  });
+});
+
+/**
+ * The clone is partial (`--filter=blob:none`), like ReviewBot's, and made without a checkout, so
+ * the base's blobs are not there either: as for a base branch that moved since the last run.
+ */
+function partialSetup() {
+  const root = mkdtempSync(path.join(os.tmpdir(), "reviewbot-partial-"));
+  const work = path.join(root, "work");
+  mkdirSync(work);
+  git(work, "init", "-q");
+  const base = commit(work, null, { "a.txt": "one\ntwo\n", "old.txt": "moved\n".repeat(20), "gone.txt": "bye\n", "same.txt": "kept\n" }, "base");
+  git(work, "checkout", "-q", "--detach", base);
+  writeFileSync(path.join(work, "a.txt"), "one\nTWO\n");
+  git(work, "mv", "old.txt", "new.txt");
+  git(work, "rm", "-q", "gone.txt");
+  writeFileSync(path.join(work, "feature.txt"), "new\n");
+  git(work, "add", "-A");
+  git(work, "commit", "-q", "-m", "pr");
+  const head = git(work, "rev-parse", "HEAD");
+  const origin = path.join(root, "origin.git");
+  git(root, "init", "-q", "--bare", origin);
+  git(origin, "config", "uploadpack.allowFilter", "true");
+  git(work, "push", "-q", origin, `${base}:refs/heads/main`, `${head}:refs/pull/1/head`);
+  const env = { ...loadEnv({}), dataDir: root, workDir: root, dropPrivileges: false };
+  const clone = repoDir(env, "acme/app");
+  mkdirSync(path.dirname(clone), { recursive: true });
+  const url = `file://${origin.replace(/\\/g, "/")}`;
+  git(root, "clone", "-q", "--filter=blob:none", "--no-checkout", url, clone);
+  /** Like the runner: no way to fetch a missing blob (no credentials there; here, no remote). */
+  const offline = () => git(clone, "remote", "set-url", "origin", path.join(root, "no-such-remote"));
+  return { root, env, clone, base, head, offline };
+}
+
+describe("git in a step: what the runner can do in its worktree", { timeout: 30_000 }, () => {
+  it("a partial clone without the blobs cannot diff offline: what the runner would see without the prefetch", () => {
+    const t = partialSetup();
+    git(t.clone, "fetch", "-q", "origin", "+refs/pull/1/head:refs/remotes/pr/1");
+    t.offline();
+    expect(() => git(t.clone, "diff", "--stat", t.base, t.head)).toThrow();
+  });
+
+  it("after the test merge, diff, --stat, rename detection and merge-base against the base need nothing from the network", async () => {
+    const t = partialSetup();
+    const merge = await buildTestMerge(t.env, "acme/app", "main", 1, t.head);
+    expect(merge.kind).toBe("merge");
+    const tree = await addWorktree(t.env, "acme/app", "t1", (merge as { mergeSha: string }).mergeSha);
+    t.offline();
+    // What a test-selection script runs in its worktree, where HEAD is the test merge.
+    expect(git(tree, "merge-base", t.base, "HEAD")).toBe(t.base);
+    expect(git(tree, "diff", "--name-only", `${t.base}...HEAD`).split("\n").sort()).toEqual(["a.txt", "feature.txt", "gone.txt", "new.txt"]);
+    expect(git(tree, "diff", "--stat", `${t.base}...HEAD`)).toContain("4 files changed");
+    expect(git(tree, "diff", "--name-status", "-M", t.base, "HEAD")).toMatch(/^R100\told\.txt\tnew\.txt$/m);
+    expect(git(tree, "diff", t.base, "HEAD", "--", "a.txt")).toContain("+TWO");
+    // Against the working tree too (`vitest --changed <base>` does that).
+    expect(git(tree, "diff", "--name-only", t.base)).toContain("a.txt");
+  });
+
+  it("writes the files the test merge changes next to the worktree: both paths of a rename, deletions too; removed with it", async () => {
+    const t = partialSetup();
+    const merge = (await buildTestMerge(t.env, "acme/app", "main", 1, t.head)) as { mergeSha: string };
+    const tree = await addWorktree(t.env, "acme/app", "t1", merge.mergeSha);
+    const list = readFileSync(changedFilesPath(tree), "utf8");
+    expect(list.endsWith("\n")).toBe(true);
+    expect(list.trim().split("\n").sort()).toEqual(["a.txt", "feature.txt", "gone.txt", "new.txt", "old.txt"]);
+    // Outside the worktree: the project's own `git status` never sees it.
+    expect(path.dirname(changedFilesPath(tree))).toBe(path.dirname(tree));
+    await removeWorktree(t.env, "acme/app", tree);
+    expect(existsSync(changedFilesPath(tree))).toBe(false);
+  });
+
+  it("makes the repository's cache folder, which stays when the worktree goes", async () => {
+    const t = partialSetup();
+    const merge = (await buildTestMerge(t.env, "acme/app", "main", 1, t.head)) as { mergeSha: string };
+    const tree = await addWorktree(t.env, "acme/app", "t1", merge.mergeSha);
+    const cache = repoCacheDir(t.env, "Acme/App");
+    expect(cache).toBe(path.join(t.root, "cache", "repos", "acme", "app"));
+    writeFileSync(path.join(cache, ".eslintcache"), "{}");
+    await removeWorktree(t.env, "acme/app", tree);
+    expect(existsSync(path.join(cache, ".eslintcache"))).toBe(true);
+    rmSync(t.root, { recursive: true, force: true });
   });
 });

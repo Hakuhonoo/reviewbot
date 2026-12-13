@@ -1,17 +1,23 @@
 import { createHash } from "node:crypto";
-import { activeStages, type RepoConfig, type Settings, type Stage } from "../config/schema.js";
+import { activeStages, groupSizes, stageProviderIds, type RepoConfig, type Settings, type Stage } from "../config/schema.js";
 import { DEFAULT_MIN_SEVERITY } from "../stages/review/verdict.js";
 
 /**
  * Incremental retries. Every report ends with a marker (an HTML comment, so GitHub does not show it)
  * holding JSON: the hash of the workflow the run checked and the units that failed, a unit being a
  * stage or one batch of an AI review stage. The next run of the pull request reads the marker of
- * ReviewBot's last report and, when the workflow is still the same, checks those units first. Only
- * when they all pass does the rest run, in the same job, on the same head and test merge.
+ * ReviewBot's last report and, when the workflow is still the same, each AI review stage reviews its
+ * batches with a file that failed first (and the others after them, in the same stage run).
  *
- * The marker decides only the order, never what has to pass: a run merges only when every stage
- * (and every batch of every review) passed on the head being merged, as without it. A forged or
- * stale marker can at worst make a run check things in a worse order. Pure, so it is unit-tested.
+ * The stages themselves always run in their groups, as without a marker: a failed stage needs the
+ * groups before it, and the stages of its own group and of the groups before run beside those anyway,
+ * so checking "what failed first" would only make the rest wait. Failed command stages stay in the
+ * marker (they cost a few bytes and the format is unchanged), but nothing reads them.
+ *
+ * The marker decides only the order of review batches, never what has to pass: a run merges only when
+ * every stage (and every batch of every review) passed on the head being merged, as without it. A
+ * forged or stale marker can at worst make a review check its batches in a worse order. Pure, so it
+ * is unit-tested.
  */
 
 export const MARKER_PREFIX = "reviewbot-retry";
@@ -24,8 +30,8 @@ const MAX_MARKER = 32_000;
 export type FailedUnit = { stage: string; batch?: number; files?: string[] };
 export type RetryMarker = { workflow: string; failed: FailedUnit[] };
 
-/** What a run checks first. Review stages named in `files` review only their batches with those files first. */
-export type Focus = { stages: Set<string>; files: Map<string, Set<string>> };
+/** By review stage id: the hashes of the files whose batches that stage reviews first. */
+export type Focus = { files: Map<string, Set<string>> };
 
 /** A short, stable name of a changed file (paths are not repeated in the marker). */
 export const pathHash = (path: string) => createHash("sha256").update(path).digest("hex").slice(0, 8);
@@ -49,18 +55,36 @@ export function workflowHash(repo: RepoConfig, settings: Settings): string {
   const stages = activeStages(repo);
   const providers = stages
     .filter((s) => s.kind === "ai-review")
-    .map((s) => settings.aiProviders.find((p) => p.id === ((s as { provider?: string }).provider || settings.defaultAiProvider)) ?? null);
+    .map((s) => {
+      const found = stageProviderIds(settings, s as { provider?: string }).map((id) => settings.aiProviders.find((p) => p.id === id) ?? null);
+      // One provider hashes as before the review order existed: no full run of every pull request after the update.
+      return found.length === 1 ? found[0] : found;
+    });
   // Databases count only when there are any, and a stage's `databases` only when it says something:
   // adding these fields changed no existing hash (no full run of every pull request after the update).
   const databases = repo.databases.length ? { databases: repo.databases } : {};
   // The same for the minimum severity of review findings: it counts only when it is not the default.
   const severity = stages.some((s) => s.kind === "ai-review") && settings.minSeverity !== DEFAULT_MIN_SEVERITY ? { minSeverity: settings.minSeverity } : {};
-  const hashed = stages.map((s) => {
-    if (s.kind !== "command" || Object.keys(s.databases).length) return s;
-    const { databases: _none, ...rest } = s;
+  // Where a stage may run (`runOn`) and whether it stops when another fails (`stopIfOthersFail`)
+  // change nothing about what it checks: never part of the hash. A stage hashes with the `mode` it
+  // would have had before groups (async beside others, sync alone), so the update to groups ran no
+  // pull request in full; only where those modes no longer say the groups (two parallel groups in a
+  // row) do the groups count as well, so moving a group's border still runs everything.
+  const sizes = groupSizes(stages);
+  const modes = stages.map((s) => ((sizes.get(s.group) ?? 0) > 1 ? "async" : "sync"));
+  const fromModes = modes.map((m, i) => i > 0 && m === "async" && modes[i - 1] === "async");
+  const sameGroup = stages.map((s, i) => i > 0 && s.group === stages[i - 1].group);
+  const borders = fromModes.some((v, i) => v !== sameGroup[i]) ? { groups: stages.map((s) => s.group) } : {};
+  const hashed = stages.map((stage, i) => {
+    const { stopIfOthersFail: _stop, group: _group, ...grouped } = stage;
+    const s = { ...grouped, mode: modes[i] };
+    if (s.kind !== "command") return s;
+    const { runOn: _where, ...withoutPlace } = s;
+    if (Object.keys(s.databases).length) return withoutPlace;
+    const { databases: _none, ...rest } = withoutPlace;
     return rest;
   });
-  return createHash("sha256").update(canonical({ env: repo.env, stages: hashed, providers, ...databases, ...severity })).digest("hex").slice(0, 12);
+  return createHash("sha256").update(canonical({ env: repo.env, stages: hashed, providers, ...databases, ...severity, ...borders })).digest("hex").slice(0, 12);
 }
 
 /**
@@ -110,35 +134,27 @@ export function parseMarker(body: string | null | undefined): RetryMarker | null
 }
 
 /**
- * What to check first, from the marker of the last report; null runs everything (no marker, another
- * workflow, nothing failed that still exists).
- *
- * A failed command stage is retried with every command stage before it: an earlier stage may prepare
- * what it needs (installed packages, a build, a database), and the order of the stages is the only
- * dependency ReviewBot knows. A review stage prepares nothing for others: its failed batches alone
- * are retried, or the whole stage when the marker names no batch of it (it could not run, or the
- * lockfile check failed).
+ * Which batches each review stage reviews first, from the marker of the last report; null when none
+ * (no marker, another workflow, no failed review batch named by its files of a stage that still
+ * exists). A review stage named without batches (it could not run, or the lockfile check failed)
+ * simply runs whole, as do command stages: see the top of this file.
  */
 export function planFocus(stages: readonly Stage[], marker: RetryMarker | null, workflow: string): Focus | null {
-  if (!marker || marker.workflow !== workflow || !marker.failed.length) return null;
-  const byId = new Map(stages.map((s, i) => [s.id, i]));
-  const focus: Focus = { stages: new Set(), files: new Map() };
+  if (!marker || marker.workflow !== workflow) return null;
+  const reviews = new Set(stages.filter((s) => s.kind === "ai-review").map((s) => s.id));
   const whole = new Set<string>();
-  let lastCommand = -1;
+  const files = new Map<string, Set<string>>();
   for (const unit of marker.failed) {
-    const index = byId.get(unit.stage);
-    if (index === undefined) continue;
-    const stage = stages[index];
-    focus.stages.add(stage.id);
-    if (stage.kind === "command") lastCommand = Math.max(lastCommand, index);
-    else if (unit.batch === undefined || !unit.files?.length) whole.add(stage.id);
-    else {
-      const files = focus.files.get(stage.id) ?? new Set<string>();
-      for (const f of unit.files) files.add(f);
-      focus.files.set(stage.id, files);
+    if (!reviews.has(unit.stage)) continue;
+    if (unit.batch === undefined || !unit.files?.length) {
+      whole.add(unit.stage);
+      continue;
     }
+    const set = files.get(unit.stage) ?? new Set<string>();
+    for (const f of unit.files) set.add(f);
+    files.set(unit.stage, set);
   }
-  for (const id of whole) focus.files.delete(id);
-  for (let i = 0; i < lastCommand; i++) if (stages[i].kind === "command") focus.stages.add(stages[i].id);
-  return focus.stages.size ? focus : null;
+  // A stage that failed whole last time has no batch to put first.
+  for (const id of whole) files.delete(id);
+  return files.size ? { files } : null;
 }

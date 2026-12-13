@@ -144,6 +144,60 @@ describe("forwarders", () => {
   }
   const secretOf = (args: string[]) => args.find((a) => a.startsWith("--secret="))!.slice("--secret=".length);
 
+  it("none start in helper mode, not even on a configuration change, and nothing is queued", async () => {
+    const scans: string[] = [];
+    const scan = vi.spyOn(Bot.prototype as unknown as { catchUpRepo: (repo: string, reason: string) => Promise<void> }, "catchUpRepo").mockImplementation(async (repo, reason) => {
+      scans.push(`${repo}: ${reason}`);
+    });
+    try {
+      const dir = mkdtempSync(path.join(os.tmpdir(), "rb-fwd-"));
+      writeFileSync(path.join(dir, "config.json"), JSON.stringify({ repos: [{ repo: "acme/app" }, { repo: "acme/lib", enabled: false }] }));
+      const config = new ConfigStore(path.join(dir, "config.json"));
+      let spawned = 0;
+      const spawnForwarder = () => {
+        spawned++;
+        return Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: () => true }) as unknown as ChildProcess;
+      };
+      const bot = new Bot({ ...loadEnv({}), dataDir: dir, workDir: dir }, config, new RunStore(path.join(dir, "runs"), path.join(dir, "logs")), (t) => t, {}, spawnForwarder);
+      bot.holdForHelperMode();
+      // Enabling another repository would start its forwarder: not in helper mode.
+      config.update((c) => {
+        c.settings.paused = false;
+        c.repos[1].enabled = true;
+      });
+      expect(spawned).toBe(0);
+      const pr = { repo: "acme/app", number: 7, headSha: "a".repeat(40), baseRef: "main", headRepo: "acme/app", state: "open", draft: false, title: "t", author: "u" };
+      expect(bot.offer(pr as never, "webhook")).toBe(false);
+      await expect(bot.rerun("acme/app", 7)).rejects.toThrow(/works as a helper/);
+      await bot.catchUp("startup");
+      expect(scans).toEqual([]);
+      // Becoming a helper failed after all: back to normal; the next change starts the forwarders.
+      bot.releaseHelperHold();
+      config.update(() => {});
+      expect(spawned).toBe(2);
+      void bot.shutdown();
+    } finally {
+      scan.mockRestore();
+    }
+  });
+
+  it("a released hold looks at the open pull requests again (what came meanwhile was refused)", async () => {
+    const scans: string[] = [];
+    const scan = vi.spyOn(Bot.prototype as unknown as { catchUpRepo: (repo: string, reason: string) => Promise<void> }, "catchUpRepo").mockImplementation(async (repo, reason) => {
+      scans.push(`${repo}: ${reason}`);
+    });
+    try {
+      const { bot } = setup({}, ["acme/app"]);
+      bot.holdForHelperMode();
+      bot.releaseHelperHold();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(scans).toEqual(["acme/app: helper mode not entered"]);
+      void bot.shutdown();
+    } finally {
+      scan.mockRestore();
+    }
+  });
+
   it("get a new random secret per start, never a configured one, and only running forwarders' secrets verify", () => {
     const { bot, spawned } = setup({ REVIEWBOT_WEBHOOK_SECRET: "configured-secret-value" }, ["acme/app", "acme/lib"]);
     expect(spawned).toHaveLength(2);

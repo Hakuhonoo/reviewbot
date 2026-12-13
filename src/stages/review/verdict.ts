@@ -5,7 +5,7 @@ export type ReviewComment = { path: string; line: number; severity: Severity; bo
 export type ReviewVerdict = {
   /** `not_reviewed`: the review could not see or finish the change. That is no judgment of the code. */
   verdict: "approve" | "request_changes" | "not_reviewed";
-  /** Findings at or above the minimum severity (see gradeVerdict): ReviewBot counts them, not the model. */
+  /** Findings at or above the minimum severity (see gradeVerdict): ReviewBot counts them, not the model. `comments` keeps every finding, blocking or not. */
   blockingIssues: number;
   summary: string;
   comments: ReviewComment[];
@@ -14,7 +14,7 @@ export type ReviewVerdict = {
 /** Where a severity stands on the scale: 0 (notice) to 4 (critical). */
 export const severityRank = (severity: Severity): number => SEVERITIES.indexOf(severity);
 
-/** The default of `settings.minSeverity`: medium, high and critical findings block and are posted. */
+/** The default of `settings.minSeverity`: medium, high and critical findings block; every finding is posted. */
 export const DEFAULT_MIN_SEVERITY: Severity = "medium";
 
 /** The scale given to every provider, so all of them rate findings the same way. */
@@ -81,17 +81,18 @@ export function parseReviewVerdict(raw: unknown): ReviewVerdict {
 }
 
 /**
- * What of a batch verdict counts, by `settings.minSeverity`: the findings at or above it block and
- * are posted; the ones below are dropped. The verdict follows from them, whatever the model said:
- * a serious finding blocks an "approve", and findings below the minimum alone do not block. A
- * requested change that names no finding at all blocks as one (it fails closed). Idempotent.
+ * What of a batch verdict blocks, by `settings.minSeverity`: the findings at or above it block; the
+ * ones below do not, but every finding is kept and posted with its severity, so none is lost. The
+ * verdict follows from them, whatever the model said: a serious finding blocks an "approve", and
+ * findings below the minimum alone do not block. A requested change that names no finding at all
+ * blocks as one (it fails closed). Idempotent.
  */
 export function gradeVerdict(review: ReviewVerdict, minSeverity: Severity): ReviewVerdict {
   if (review.verdict === "not_reviewed") return review;
-  const comments = review.comments.filter((c) => severityRank(c.severity) >= severityRank(minSeverity));
+  const blocking = review.comments.filter((c) => severityRank(c.severity) >= severityRank(minSeverity));
   const unnamed = review.verdict === "request_changes" && !review.comments.length ? 1 : 0;
-  const blockingIssues = comments.length + unnamed;
-  return { ...review, verdict: blockingIssues ? "request_changes" : "approve", blockingIssues, comments };
+  const blockingIssues = blocking.length + unnamed;
+  return { ...review, verdict: blockingIssues ? "request_changes" : "approve", blockingIssues };
 }
 
 /** A verdict with every secret value removed from its text (a prompt injection could ask for them). */

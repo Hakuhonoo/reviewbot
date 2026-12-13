@@ -3,7 +3,7 @@ import { createServer, type Server } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { canBind, createReaper, parseRead, procSource, processTag, readAsUsers, runTagPrefix, slotTagPrefix, systemReaper, type Proc, type ProcSource, type ReadAs } from "../src/core/processes.js";
+import { canBind, CpuMeter, createReaper, parseRead, procSource, processTag, readAsUsers, runTagPrefix, slotTagPrefix, stepCpu, systemReaper, type Proc, type ProcSource, type ReadAs } from "../src/core/processes.js";
 import { run } from "../src/core/run.js";
 
 /** A process table the test changes: a kill takes the process away unless it ignores that signal. */
@@ -76,6 +76,44 @@ describe("stopping what pull request code left running", () => {
     expect([...t.live.keys()]).toEqual([1, 33, 34]);
   });
 
+  it("frees a slot's ports: stops the runner's listeners on them, tagged or not, and nothing of another user or on a free port", async () => {
+    const t = fakeTable(
+      [
+        proc(60, undefined, { command: "next-server (v15.5.28)" }),
+        proc(61, "0:old-run:e2e-1"),
+        proc(62, undefined, { uid: 0, command: "root's server" }),
+        proc(63, undefined, { command: "listens on a port that is free again" }),
+        proc(64, undefined, { command: "not listening" }),
+      ],
+      { 30001: [60], 30002: [61, 62], 30003: [63] }
+    );
+    const reaper = createReaper({ source: t.source, kill: t.kill, uids: [RUNNER], graceMs: 20, portFree: async (port) => ![30001, 30002].includes(port) });
+    const stopped = await reaper.freePorts([30000, 30001, 30002, 30003]);
+    expect(stopped.map((p) => p.pid).sort()).toEqual([60, 61]);
+    expect([...t.live.keys()]).toEqual([62, 63, 64]);
+    // Nothing to do when every port is free: no process is even listed.
+    expect(await createReaper({ source: { ...t.source, list: () => { throw new Error("listed"); } }, uids: [RUNNER], portFree: async () => true }).freePorts([30000])).toEqual([]);
+  });
+
+  it("sums the memory of a run's processes per stage tag: only the unprivileged users', only that run's, a server in a session of its own too", () => {
+    const t = fakeTable([
+      proc(70, "0:run-a:e2e-1", { rssKb: 1024 * 300 }),
+      proc(71, "0:run-a:e2e-1", { rssKb: 1024 * 200, command: "next-server (its own session)" }),
+      proc(72, "0:run-a:lint", { rssKb: 1024 * 50 }),
+      proc(73, "0:run-b:e2e-1", { rssKb: 1024 * 999 }),
+      proc(74, "0:run-a:e2e-1", { uid: 0, rssKb: 1024 * 999 }),
+      proc(75, "0:run-a:typecheck"),
+    ]);
+    const reaper = createReaper({ source: t.source, kill: t.kill, uids: [RUNNER] });
+    expect(Object.fromEntries(reaper.memoryByTag(runTagPrefix(0, "run-a")))).toEqual({ "0:run-a:e2e-1": 500, "0:run-a:lint": 50 });
+    // The sampler gets the memory and the processor time from one reading of the processes.
+    let lists = 0;
+    const counted = createReaper({ source: { ...t.source, list: () => (lists++, t.source.list()) }, kill: t.kill, uids: [RUNNER] });
+    const sample = counted.sampleByTag!(runTagPrefix(0, "run-a"));
+    expect(lists).toBe(1);
+    expect(Object.fromEntries(sample.memory)).toEqual({ "0:run-a:e2e-1": 500, "0:run-a:lint": 50 });
+  });
+
   it("names the process that holds a busy port", async () => {
     const t = fakeTable([proc(40, undefined, { command: "next-server (v15.5.28)" })], { 30001: [40] });
     const reaper = createReaper({ source: t.source, kill: t.kill, uids: [RUNNER], portFree: async (port) => port !== 30001 && port !== 30002 });
@@ -97,13 +135,13 @@ describe("stopping what pull request code left running", () => {
 describe("reading /proc", () => {
   function fakeProc() {
     const root = mkdtempSync(path.join(os.tmpdir(), "reviewbot-proc-"));
-    const add = (pid: number, p: { comm: string; state: string; uid: number; environ: string[]; cmdline: string[] }) => {
+    const add = (pid: number, p: { comm: string; state: string; uid: number; environ: string[]; cmdline: string[]; rssKb?: number }) => {
       const dir = path.join(root, String(pid));
       mkdirSync(dir);
       // Fields after "(comm)": state is the first, starttime the 20th.
       const after = [p.state, ...Array.from({ length: 18 }, (_, i) => String(i)), `${pid}999`, "rest"];
       writeFileSync(path.join(dir, "stat"), `${pid} (${p.comm}) ${after.join(" ")}`);
-      writeFileSync(path.join(dir, "status"), `Name:\t${p.comm}\nUid:\t${p.uid}\t${p.uid}\t${p.uid}\t${p.uid}\n`);
+      writeFileSync(path.join(dir, "status"), `Name:\t${p.comm}\nUid:\t${p.uid}\t${p.uid}\t${p.uid}\t${p.uid}\n${p.rssKb !== undefined ? `VmRSS:\t${p.rssKb} kB\n` : ""}`);
       writeFileSync(path.join(dir, "environ"), p.environ.join("\0") + "\0");
       writeFileSync(path.join(dir, "cmdline"), p.cmdline.join("\0") + "\0");
       return dir;
@@ -118,12 +156,52 @@ describe("reading /proc", () => {
     add(102, { comm: "npm", state: "Z", uid: 1500, environ: [], cmdline: [] });
     const source = procSource(root);
     expect(source.list()).toEqual([
-      { pid: 100, uid: 1500, starttime: "100999", command: "next-server (v15.5.28)", tag: "0:run:e2e-1" },
-      { pid: 101, uid: 0, starttime: "101999", command: "sh -c true" },
+      { pid: 100, uid: 1500, starttime: "100999", command: "next-server (v15.5.28)", tag: "0:run:e2e-1", cpuMs: expect.any(Number) },
+      { pid: 101, uid: 0, starttime: "101999", command: "sh -c true", cpuMs: expect.any(Number) },
     ]);
     expect(source.alive(100)).toBe("100999");
     expect(source.alive(102)).toBeNull();
     expect(source.alive(103)).toBeNull();
+  });
+
+  it("reads a process's resident memory when its status has it", () => {
+    const { root, add } = fakeProc();
+    add(110, { comm: "node", state: "S", uid: 1500, environ: ["REVIEWBOT_PROCESS=0:run:e2e-1"], cmdline: ["node"], rssKb: 204800 });
+    expect(procSource(root).list()).toEqual([{ pid: 110, uid: 1500, starttime: "110999", command: "node", tag: "0:run:e2e-1", rssKb: 204800, cpuMs: expect.any(Number) }]);
+  });
+
+  it("reads a process's processor time (utime + stime, fields 14 and 15) and adds up what each process used between readings", () => {
+    const { root, add } = fakeProc();
+    add(120, { comm: "node (worker)", state: "S", uid: 1500, environ: ["REVIEWBOT_PROCESS=0:run:e2e-1"], cmdline: ["node"] });
+    // The fake's fields 14 and 15 are "10" and "11": 21 ticks (ms by the clock ticks per second here).
+    const [proc] = procSource(root).list();
+    expect(proc.cpuMs).toBeGreaterThan(0);
+    expect(Number.isInteger(Math.round((proc.cpuMs! * 1000) / 21))).toBe(true);
+    const meter = new CpuMeter();
+    meter.add(new Map([["a", new Map([["1@5", 1000], ["2@6", 500]])]]));
+    meter.add(new Map([["a", new Map([["1@5", 1800], ["3@7", 200]])], ["b", new Map([["4@8", 300]])]]));
+    // A reused pid is another process (another start time): counted from 0.
+    meter.add(new Map([["a", new Map([["1@9", 100]])]]));
+    expect(meter.total("a")).toBe(1800 + 500 + 200 + 100);
+    expect(meter.total("b")).toBe(300);
+    expect(meter.total("c")).toBe(0);
+    // Each step's processor time once it ends: the readings when it starts and ends.
+    let now = 0;
+    const track = stepCpu(() => now);
+    track([{ startedAt: 1 }]);
+    now = 400;
+    expect(track([{ startedAt: 1, finishedAt: 2 }, { startedAt: 2 }])).toEqual([{ startedAt: 1, finishedAt: 2, cpuMs: 400 }, { startedAt: 2 }]);
+    now = 1000;
+    expect(track<{ startedAt: number; finishedAt: number; cpuMs?: number }>([{ startedAt: 1, finishedAt: 2 }, { startedAt: 2, finishedAt: 3 }]).map((s) => s.cpuMs)).toEqual([400, 600]);
+    // A reading that fails leaves the step without a time, never the whole total as its own.
+    let fail = true;
+    const shaky = stepCpu(() => {
+      if (fail) throw new Error("no /proc");
+      return 50_000;
+    });
+    shaky([{ startedAt: 1 }]);
+    fail = false;
+    expect(shaky<{ startedAt: number; finishedAt?: number; cpuMs?: number }>([{ startedAt: 1, finishedAt: 2 }])[0].cpuMs).toBeUndefined();
   });
 
   it.skipIf(process.platform === "win32")("finds the process listening on a port by the socket's inode", () => {

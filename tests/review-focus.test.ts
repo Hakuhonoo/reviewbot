@@ -1,22 +1,22 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import type { RunOptions } from "../src/core/run.js";
 import { installProvider, providerModule } from "../src/ai/registry.js";
 import { memoryKey, reviewMemory } from "../src/core/review-memory.js";
 import { reviewStageSchema, settingsSchema } from "../src/config/schema.js";
 import { pathHash } from "../src/core/retry.js";
 import type { ReviewProgress } from "../src/core/runs.js";
 import { loadEnv } from "../src/env.js";
-import type { BatchResult } from "../src/stages/review/plan.js";
 import { runReviewStage } from "../src/stages/review/review.js";
 import type { ReviewFocus, StageContext } from "../src/stages/types.js";
 import type { Severity } from "../src/stages/review/verdict.js";
 
 /**
- * The review stage in the two parts of an incremental retry, on a real git change: first only the
- * batches with a file that failed last time, then the others, reusing the first part's results.
+ * The review stage in an incremental retry, on a real git change: first the batches with a file that
+ * failed last time, then, only when they pass, the others in the same stage run.
  */
 
 /** A reviewer with tools of its own that reads every batch and finds a bug in the files of `bad`. */
@@ -66,24 +66,60 @@ if (!providerModule("test-tools")) {
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 
 /**
- * A repository whose change touches a.ts, b.ts and c.ts, one batch each, reviewed by the fake
- * tools provider (or the provider of `kind`).
+ * The real git change every test reviews: a.ts, b.ts and c.ts added on top of a base commit, made
+ * once for the file. Each git process costs tens of milliseconds, several hundred on a loaded
+ * machine, and every review runs eight of them; the tree never changes, so each distinct git
+ * command of the review stage runs for real once and its output file is reused after that.
  */
-function change(minSeverity?: Severity, reviewMemoryBudgetMb?: number, kind = "test-tools", maxParallelBatches?: number) {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "reviewbot-focus-"));
-  const tree = path.join(dir, "tree");
+const shared = vi.hoisted(() => ({ tree: "", baseSha: "", headSha: "" }));
+vi.mock("../src/core/run.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/core/run.js")>();
+  /** What git wrote to `--output=`, by the rest of its arguments. */
+  const outputs = new Map<string, Promise<string>>();
+  return {
+    ...actual,
+    runOk: async (command: string, args: readonly string[], options: RunOptions = {}) => {
+      const output = args.find((a) => a.startsWith("--output="));
+      if (command !== "git" || !shared.tree || options.cwd !== shared.tree || !output) return actual.runOk(command, args, options);
+      const key = args.filter((a) => a !== output).join("\0");
+      let text = outputs.get(key);
+      if (!text) {
+        const file = output.slice("--output=".length);
+        text = actual.runOk(command, args, options).then(() => readFileSync(file, "utf8"));
+        outputs.set(key, text);
+      }
+      writeFileSync(output.slice("--output=".length), await text);
+      return "";
+    },
+  };
+});
+
+beforeAll(() => {
+  const tree = path.join(mkdtempSync(path.join(os.tmpdir(), "reviewbot-focus-")), "tree");
   mkdirSync(tree);
   git(tree, "init", "-q");
   git(tree, "config", "user.email", "t@example.com");
   git(tree, "config", "user.name", "t");
+  git(tree, "config", "core.autocrlf", "false");
   writeFileSync(path.join(tree, "README.md"), "x\n");
   git(tree, "add", ".");
   git(tree, "commit", "-qm", "base");
-  const baseSha = git(tree, "rev-parse", "HEAD");
+  shared.baseSha = git(tree, "rev-parse", "HEAD");
   for (const f of ["a.ts", "b.ts", "c.ts"]) writeFileSync(path.join(tree, f), Array.from({ length: 120 }, (_, i) => `export const ${f[0]}${i} = ${i};`).join("\n") + "\n");
   git(tree, "add", ".");
   git(tree, "commit", "-qm", "change");
-  const settings = settingsSchema.parse({ aiProviders: [{ id: "tools", name: "Tools", kind, model: "m" }], defaultAiProvider: "tools", minSeverity, reviewMemoryBudgetMb, maxParallelBatches });
+  shared.headSha = git(tree, "rev-parse", "HEAD");
+  shared.tree = tree;
+});
+
+/**
+ * The change, one batch a file, reviewed by the fake tools provider (or the provider of `kind`),
+ * with a data dir of its own.
+ */
+function change(minSeverity?: Severity, reviewMemoryBudgetMb?: number, kind = "test-tools", maxParallelBatches?: number) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "reviewbot-focus-"));
+  const { tree, baseSha, headSha } = shared;
+  const settings = settingsSchema.parse({ aiProviders: [{ id: "tools", name: "Tools", kind, model: "m" }], aiProviderOrder: ["tools"], minSeverity, reviewMemoryBudgetMb, maxParallelBatches });
   const log: string[] = [];
   /** The review progress the stage reported, in order. */
   const progress: ReviewProgress[] = [];
@@ -92,7 +128,7 @@ function change(minSeverity?: Severity, reviewMemoryBudgetMb?: number, kind = "t
       env: { ...loadEnv({}), dataDir: dir, workDir: dir, dropPrivileges: false },
       repo: { repo: "acme/app", baseBranch: "main" },
       settings,
-      job: { repo: "acme/app", number: 7, sha: git(tree, "rev-parse", "HEAD"), baseSha, mergeSha: "merge", slot: 0 },
+      job: { repo: "acme/app", number: 7, sha: headSha, baseSha, mergeSha: "merge", slot: 0 },
       tree,
       signal,
       log: (text: string) => void log.push(text),
@@ -103,7 +139,7 @@ function change(minSeverity?: Severity, reviewMemoryBudgetMb?: number, kind = "t
       focus,
     }) as unknown as StageContext;
   // Small batches: each file is a batch of its own.
-  const stage = reviewStageSchema.parse({ id: "review", kind: "ai-review", batchLines: 200 });
+  const stage = { ...reviewStageSchema.parse({ id: "review", kind: "ai-review", batchLines: 200 }), group: 1 };
   const review = async (focus?: ReviewFocus, signal?: AbortSignal) => {
     reviewed.push([]);
     return runReviewStage(ctx(focus, signal), stage);
@@ -111,84 +147,87 @@ function change(minSeverity?: Severity, reviewMemoryBudgetMb?: number, kind = "t
   return { review, log, progress };
 }
 
-describe("a review stage retried in two parts", () => {
-  it("first only the batches with a file that failed, then the others; the whole verdict covers every batch", async () => {
-    const { review } = change();
+describe("a review stage in an incremental retry", () => {
+  it("the batches with a file that failed first; when they pass, the others in the same run; the verdict covers every batch", async () => {
+    const { review, log } = change();
     bad = [];
-    const first = await review({ files: new Set([pathHash("b.ts")]) });
-    expect(reviewed.at(-1)).toEqual([2]);
-    expect(first).toMatchObject({ state: "success" });
-    expect(first.description).toMatch(/^Earlier failing batches pass/);
-    expect(first.batches!.map((r) => r.batch.index)).toEqual([2]);
-
-    const rest = await review({ earlier: first.batches });
-    expect(reviewed.at(-1)).toEqual([1, 3]);
-    expect(rest.state).toBe("success");
-    expect(rest.batches!.map((r) => r.batch.index)).toEqual([1, 2, 3]);
-    expect(rest.review!.summary).toMatch(/3 files in 3 batches; every line/);
+    const outcome = await review({ files: new Set([pathHash("b.ts")]) });
+    // Batch 2 alone first (the others wait for it), then 1 and 3 together.
+    expect(reviewed.at(-1)).toEqual([2, 1, 3]);
+    const text = log.join("");
+    expect(text.indexOf("batch 2 end")).toBeLessThan(text.indexOf("batch 1 start"));
+    expect(text.indexOf("batch 2 end")).toBeLessThan(text.indexOf("batch 3 start"));
+    expect(text).toContain("the batches that failed last time pass; reviewing the others");
+    expect(outcome).toMatchObject({ state: "success", description: "Approved (3 batches)" });
+    expect(outcome.batches!.map((r) => r.batch.index)).toEqual([1, 2, 3]);
+    expect(outcome.review!.summary).toMatch(/3 files in 3 batches; every line/);
   });
 
-  it("the first part counts against its own batches and lines; the rest goes on from there over all of them", async () => {
+  it("counts against the batches that failed last time while they run, then against all of them", async () => {
     const { review, progress } = change();
     bad = [];
-    const first = await review({ files: new Set([pathHash("b.ts")]) });
-    const firstPart = progress.splice(0);
-    const lines = firstPart[0].lines / 3;
-    expect(firstPart[0]).toMatchObject({ batches: 3, batchesDone: 0, retry: { batches: 1, lines } });
-    expect(firstPart[0].earlier).toBeUndefined();
-    expect(firstPart.at(-1)).toMatchObject({ batchesDone: 1, linesRead: lines, retry: { batches: 1, lines } });
-
-    await review({ earlier: first.batches });
-    expect(progress[0].retry).toBeUndefined();
-    // The UI counts the rest on its own: 3 batches, 1 of them reviewed in the first part.
-    expect(progress[0]).toMatchObject({ batches: 3, batchesDone: 1, linesRead: lines, earlier: 1 });
+    await review({ files: new Set([pathHash("b.ts")]) });
+    const lines = progress[0].lines / 3;
+    expect(progress[0]).toMatchObject({ batches: 3, batchesDone: 0, linesRead: 0, retry: { batches: 1, lines } });
+    const firstDone = progress.findIndex((p) => p.retry && p.batchesDone === 1);
+    expect(progress[firstDone]).toMatchObject({ linesRead: lines });
+    // From then on the retry count is gone and the review counts every batch.
+    expect(progress.slice(firstDone + 1).every((p) => p.retry === undefined)).toBe(true);
     expect(progress.at(-1)).toMatchObject({ batchesDone: 3, linesRead: 3 * lines });
+    expect(progress.every((p) => p.earlier === undefined)).toBe(true);
   });
 
-  it("a batch that still fails fails the first part; one that fails in the rest fails the whole review", async () => {
+  it("when a batch that failed last time still fails, the others are not reviewed and the stage fails with its findings", async () => {
     const { review } = change();
     bad = ["b.ts"];
-    const first = await review({ files: new Set([pathHash("b.ts")]) });
-    expect(first.state).toBe("failure");
-    expect(first.review!.comments).toEqual([{ path: "b.ts", line: 1, severity: "high", body: "A bug" }]);
+    const outcome = await review({ files: new Set([pathHash("b.ts")]) });
+    expect(reviewed.at(-1)).toEqual([2]);
+    expect(outcome.state).toBe("failure");
+    expect(outcome.batches!.map((r) => r.batch.index)).toEqual([2]);
+    expect(outcome.review!.comments).toEqual([{ path: "b.ts", line: 1, severity: "high", body: "A bug" }]);
+  });
 
+  it("a batch the reviewer could not fully read stops it too: the review is incomplete, never a success", async () => {
+    const { review } = change();
+    bad = [];
+    unread = [2];
+    try {
+      const outcome = await review({ files: new Set([pathHash("b.ts")]) });
+      expect(reviewed.at(-1)).toEqual([2]);
+      expect(outcome.state).toBe("error");
+    } finally {
+      unread = [];
+    }
+  });
+
+  it("when the batches that failed now pass but another one fails, the whole review fails with that batch", async () => {
+    const { review } = change();
     bad = ["c.ts"];
-    const passed = await review({ files: new Set([pathHash("b.ts")]) });
-    const rest = await review({ earlier: passed.batches });
-    expect(rest.state).toBe("failure");
-    expect(rest.review!.summary).toContain("**Batch 3** (`c.ts`)");
-    expect(rest.review!.summary).not.toContain("Batch 2");
+    const outcome = await review({ files: new Set([pathHash("b.ts")]) });
+    expect(reviewed.at(-1)).toEqual([2, 1, 3]);
+    expect(outcome.state).toBe("failure");
+    expect(outcome.review!.summary).toContain("**Batch 3** (`c.ts`)");
+    expect(outcome.review!.summary).not.toContain("Batch 2");
   });
 
-  it("a result from the first part counts only for a batch planned the same way; any other batch is reviewed again", async () => {
-    const { review } = change();
+  it("when no file that failed is in the change any more, it reviews everything at once", async () => {
+    const { review, log } = change();
     bad = [];
-    const stale: BatchResult = { batch: { index: 2, files: ["other.ts"], estimatedLines: 1 }, fullyRead: true, review: { verdict: "approve", blockingIssues: 0, summary: "", comments: [] } };
-    const rest = await review({ earlier: [stale] });
-    expect(reviewed.at(-1)).toEqual([1, 2, 3]);
-    expect(rest.batches!.map((r) => r.batch.files)).toEqual([["a.ts"], ["b.ts"], ["c.ts"]]);
-  });
-
-  it("when no file that failed is in the change any more, the first part has nothing to do and the rest reviews it all", async () => {
-    const { review } = change();
-    bad = [];
-    const first = await review({ files: new Set([pathHash("gone.ts")]) });
-    expect(reviewed.at(-1)).toEqual([]);
-    expect(first).toMatchObject({ state: "success", batches: [] });
-    const rest = await review({ earlier: first.batches });
-    expect(reviewed.at(-1)).toEqual([1, 2, 3]);
-    expect(rest.state).toBe("success");
+    const outcome = await review({ files: new Set([pathHash("gone.ts")]) });
+    expect(reviewed.at(-1)!.sort()).toEqual([1, 2, 3]);
+    expect(log.join("")).toContain("none of the batches that failed last time is in this change; the whole review runs");
+    expect(outcome).toMatchObject({ state: "success", description: "Approved (3 batches)" });
   });
 });
 
 describe("the minimum severity of review findings", () => {
-  it("findings below it neither block nor get posted, whatever the model's verdict", async () => {
+  it("findings below it do not block, whatever the model's verdict, but are kept to be posted", async () => {
     bad = ["b.ts"];
     severity = "low";
     try {
       const outcome = await change().review();
       expect(outcome.state).toBe("success");
-      expect(outcome.review).toMatchObject({ verdict: "approve", blockingIssues: 0, comments: [] });
+      expect(outcome.review).toMatchObject({ verdict: "approve", blockingIssues: 0, comments: [{ path: "b.ts", line: 1, severity: "low", body: "A bug" }] });
       expect(outcome.batches!.every((r) => r.review.verdict === "approve")).toBe(true);
     } finally {
       severity = "high";

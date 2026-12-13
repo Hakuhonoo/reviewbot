@@ -22,18 +22,24 @@ describe("severities of review findings", () => {
     expect(REVIEW_SCHEMA.properties.comments.items.properties.severity).toEqual({ type: "string", enum: ["critical", "high", "medium", "low", "notice"] });
   });
 
-  it("findings at or above the minimum block and stay; the ones below are dropped", () => {
+  it("findings at or above the minimum block; the ones below do not, but every finding is kept", () => {
     const graded = gradeVerdict(answer({ verdict: "request_changes", summary: "s", comments: [finding("notice"), finding("medium"), finding("critical"), finding("low")] }), "medium");
     expect(graded).toMatchObject({ verdict: "request_changes", blockingIssues: 2, summary: "s" });
-    expect(graded.comments.map((c) => c.severity)).toEqual(["medium", "critical"]);
+    expect(graded.comments.map((c) => c.severity)).toEqual(["notice", "medium", "critical", "low"]);
     expect(gradeVerdict(graded, "medium")).toEqual(graded);
+  });
+
+  it("the minimum severity changes only what blocks, never which findings are kept", () => {
+    const review = answer({ verdict: "request_changes", summary: "", comments: [finding("notice"), finding("low"), finding("high")] });
+    for (const min of ["notice", "low", "medium", "high", "critical"] as const) expect(gradeVerdict(review, min).comments).toEqual(review.comments);
+    expect(["notice", "low", "medium", "high", "critical"].map((min) => gradeVerdict(review, min as "notice").blockingIssues)).toEqual([3, 2, 1, 1, 0]);
   });
 
   it("the severities decide, not the model's verdict", () => {
     // An approval with a serious finding blocks.
     expect(gradeVerdict(answer({ verdict: "approve", summary: "", comments: [finding("high")] }), "medium")).toMatchObject({ verdict: "request_changes", blockingIssues: 1 });
     // Requested changes that are all below the minimum do not.
-    expect(gradeVerdict(answer({ verdict: "request_changes", summary: "", comments: [finding("notice"), finding("low")] }), "medium")).toMatchObject({ verdict: "approve", blockingIssues: 0, comments: [] });
+    expect(gradeVerdict(answer({ verdict: "request_changes", summary: "", comments: [finding("notice"), finding("low")] }), "medium")).toMatchObject({ verdict: "approve", blockingIssues: 0, comments: [{ severity: "notice" }, { severity: "low" }] });
     // Requested changes that name no finding at all block as one (fails closed).
     expect(gradeVerdict(answer({ verdict: "request_changes", summary: "", comments: [] }), "medium")).toMatchObject({ verdict: "request_changes", blockingIssues: 1 });
   });
@@ -79,6 +85,20 @@ describe("findings on GitHub", () => {
     };
     const { body } = buildReport(run, { review: { review } }, { baseBranch: "main" });
     expect(body).toContain("- `a.ts:2` **🔴 Critical:** No permission check\n- `a.ts:3` **🟠 High:** Wrong total\n- `a.ts:1` **🟡 Medium:** Off by one");
+  });
+
+  it("a failed review lists its non-blocking findings too, and says how many there are", () => {
+    const review = {
+      verdict: "request_changes" as const,
+      blockingIssues: 1,
+      summary: "",
+      comments: [
+        { path: "a.ts", line: 1, severity: "notice" as const, body: "Naming" },
+        { path: "a.ts", line: 2, severity: "high" as const, body: "Wrong total" },
+      ],
+    };
+    const { body } = buildReport(run, { review: { review } }, { baseBranch: "main" });
+    expect(body).toContain("#### ❌ Review: changes requested · 1 finding (+1 non-blocking)\n\n- `a.ts:2` **🟠 High:** Wrong total\n- `a.ts:1` **⚪ Notice:** Naming");
   });
 
   it("a finding of several paragraphs stays one list item", () => {

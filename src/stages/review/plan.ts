@@ -119,7 +119,18 @@ export function countLines(text: string): number {
   return text.endsWith("\n") ? parts - 1 : parts;
 }
 
-export type BatchResult = { batch: Batch; review: ReviewVerdict; fullyRead: boolean };
+/**
+ * A provider that could not review now (a rate limit, a used-up quota or usage limit): the batch goes
+ * to the next provider of the review order and this one is skipped for a while
+ * (src/core/provider-cooldowns.ts). `retryAfterMs`: how long, if the provider named it.
+ */
+export type Unavailable = { reason: string; retryAfterMs?: number };
+
+/**
+ * `provider`: the id of the provider whose answer this is (set by the review stage). `handedOver`:
+ * the providers that could not review this batch before it, with why, first to last.
+ */
+export type BatchResult = { batch: Batch; review: ReviewVerdict; fullyRead: boolean; unavailable?: Unavailable; provider?: string; handedOver?: { provider: string; reason: string }[] };
 
 /**
  * One batch verdict from its attempts. Coverage adds up over attempts, so findings must too: any

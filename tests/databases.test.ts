@@ -1,10 +1,10 @@
 import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { concurrencyRisks, DATABASE_KINDS, parseConfig, stageSchema, type Stage } from "../src/config/schema.js";
 import { ConfigStore } from "../src/config/store.js";
-import { adminConnection, createSql, databaseName, DatabaseServers, dropSql, loadDatabasePassword, psqlInvocation, type AdminConnection } from "../src/core/databases.js";
+import { adminConnection, createSql, databaseName, DatabaseServers, dropSql, fenceSql, loadDatabasePassword, psqlInvocation, type AdminConnection } from "../src/core/databases.js";
 import { secretValues } from "../src/env.js";
 import { DATABASE_FILES, DATABASE_SERVER_KINDS, parseServerStatuses, parseWanted, serverStatusFile, wantedFile } from "../src/updater/protocol.js";
 
@@ -87,12 +87,55 @@ describe("database security", () => {
     expect(sql).toContain(`CREATE ROLE rb_acme_app_pr5_main LOGIN PASSWORD '${"f".repeat(48)}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`);
     expect(sql).toContain("CREATE DATABASE rb_acme_app_pr5_main OWNER rb_acme_app_pr5_main;");
     expect(sql).toContain("REVOKE ALL ON DATABASE rb_acme_app_pr5_main FROM PUBLIC;");
-    expect(dropSql("rb_acme_app_pr5_main")).toBe("DROP DATABASE IF EXISTS rb_acme_app_pr5_main WITH (FORCE);\nDROP ROLE IF EXISTS rb_acme_app_pr5_main;\n");
+    expect(sql).not.toMatch(/ CREATEDB/);
+    // A leftover of the same name goes first, with whatever its role made.
+    expect(sql.startsWith(dropSql("rb_acme_app_pr5_main"))).toBe(true);
     // Only names ReviewBot makes, and only hex passwords, ever reach SQL.
     expect(() => createSql("postgres", "f".repeat(48))).toThrow();
     expect(() => createSql("rb_x; DROP DATABASE postgres", "f".repeat(48))).toThrow();
     expect(() => createSql("rb_x", "x'; DROP ROLE reviewbot; --aaaaaaaaaaaaaaaaaaaaa")).toThrow();
     expect(() => dropSql("rb_x WITH (FORCE); DROP DATABASE postgres")).toThrow();
+  });
+
+  it("createDatabases gives the role CREATEDB and nothing more", () => {
+    const sql = createSql("rb_acme_app_pr5_main", "f".repeat(48), { createDatabases: true });
+    expect(sql).toContain(`CREATE ROLE rb_acme_app_pr5_main LOGIN PASSWORD '${"f".repeat(48)}' NOSUPERUSER CREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 100;`);
+    expect(sql).toContain("REVOKE ALL ON DATABASE rb_acme_app_pr5_main FROM PUBLIC;");
+    expect(createSql("rb_acme_app_pr5_main", "f".repeat(48), { createDatabases: false })).toContain(" NOCREATEDB ");
+  });
+
+  it("drop: the role is locked out and its sessions end, then its database, every database it owns, and the role go", () => {
+    expect(dropSql("rb_acme_app_pr5_main").split("\n")).toEqual([
+      "DO $$BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rb_acme_app_pr5_main') THEN ALTER ROLE rb_acme_app_pr5_main NOLOGIN NOCREATEDB; END IF; END$$;",
+      "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename = 'rb_acme_app_pr5_main';",
+      // PostgreSQL refuses to drop a template, and the role may have flagged one of its databases (its own included): cleared first.
+      "SELECT format('ALTER DATABASE %I IS_TEMPLATE false', d.datname) FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba WHERE r.rolname = 'rb_acme_app_pr5_main' AND d.datistemplate",
+      "\\gexec",
+      "DROP DATABASE IF EXISTS rb_acme_app_pr5_main WITH (FORCE);",
+      // The databases it made, by owner; psql quotes their names (they are the run's choice) and runs each DROP alone.
+      "SELECT format('DROP DATABASE IF EXISTS %I WITH (FORCE)', d.datname) FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba WHERE r.rolname = 'rb_acme_app_pr5_main'",
+      "\\gexec",
+      "DROP ROLE IF EXISTS rb_acme_app_pr5_main;",
+      "",
+    ]);
+  });
+
+  it("fence: every database a run's role owns loses what others were given, other roles' sessions in it, and template status", () => {
+    const sql = fenceSql(["rb_acme_app_pr5_main", "rb_acme_app_pr6_main"]);
+    // Only the live runs' roles: other rb_ roles on a server of your own are left alone.
+    expect(sql).toContain("JOIN pg_roles r ON r.oid = db.datdba WHERE r.rolname IN ('rb_acme_app_pr5_main', 'rb_acme_app_pr6_main') LOOP");
+    expect(sql).not.toContain("LIKE");
+    expect(() => fenceSql([])).toThrow();
+    expect(() => fenceSql(["rb_x'); DROP ROLE reviewbot; --"])).toThrow();
+    // A new database's default ACL (NULL) gives PUBLIC CONNECT and TEMP: it is spelled out, then taken back.
+    expect(sql).toContain("aclexplode(coalesce(d.datacl, acldefault('d', d.datdba)))");
+    expect(sql).toContain("REVOKE ALL ON DATABASE %I FROM PUBLIC CASCADE");
+    expect(sql).toContain("REVOKE ALL ON DATABASE %I FROM %I CASCADE");
+    expect(sql).toContain("ALTER DATABASE %I IS_TEMPLATE false");
+    expect(sql).toContain("pg_terminate_backend(a.pid) FROM pg_stat_activity a WHERE a.datid = d.oid AND a.usename <> d.rolname");
+    // One DO block: psql sends it as one statement.
+    expect(sql.trim().startsWith("DO $$")).toBe(true);
+    expect(sql.trim().endsWith("END$$;")).toBe(true);
   });
 
   it("the admin password reaches psql through its environment; its command line has neither the password nor a statement", () => {
@@ -154,10 +197,10 @@ describe("database servers (bot side)", () => {
     return { servers, sql, admins, wanted, report, advance: (ms: number) => (now += ms), failSelectTimes: (n: number) => (failSelect = n), failCreateTimes: (n: number) => (failCreate = n) };
   }
   const signal = new AbortController().signal;
-  const created = (name: string) => [
-    `reviewbot-postgresql DROP DATABASE IF EXISTS ${name} WITH (FORCE);`,
-    `reviewbot-postgresql DROP ROLE IF EXISTS ${name};`,
-    `reviewbot-postgresql CREATE ROLE ${name} LOGIN PASSWORD '…' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 100;`,
+  const dropped = (name: string, host = "reviewbot-postgresql") => dropSql(name).split("\n").filter(Boolean).map((line) => `${host} ${line}`);
+  const created = (name: string, createdb = "NOCREATEDB") => [
+    ...dropped(name),
+    `reviewbot-postgresql CREATE ROLE ${name} LOGIN PASSWORD '…' NOSUPERUSER ${createdb} NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 100;`,
     `reviewbot-postgresql CREATE DATABASE ${name} OWNER ${name};`,
     `reviewbot-postgresql REVOKE ALL ON DATABASE ${name} FROM PUBLIC;`,
   ];
@@ -186,7 +229,7 @@ describe("database servers (bot side)", () => {
     const t = setup({ idleMinutes: 30 });
     await t.servers.create("postgresql", "rb_x_pr1_main", signal, () => undefined);
     await t.servers.drop("postgresql", "rb_x_pr1_main");
-    expect(t.sql.slice(-2)).toEqual(["reviewbot-postgresql DROP DATABASE IF EXISTS rb_x_pr1_main WITH (FORCE);", "reviewbot-postgresql DROP ROLE IF EXISTS rb_x_pr1_main;"]);
+    expect(t.sql.slice(-dropped("rb_x_pr1_main").length)).toEqual(dropped("rb_x_pr1_main"));
     expect(t.wanted().wanted).toBe(true);
     t.advance(29 * 60_000);
     t.servers.writeWanted();
@@ -230,6 +273,35 @@ describe("database servers (bot side)", () => {
     await expect(noUpdater.servers.create("postgresql", "rb_x_pr1_main", signal, () => undefined)).rejects.toThrow(/the updater does not report/);
   });
 
+  it("createDatabases: the role gets CREATEDB, its databases are fenced off every second while it lives, and not after", async () => {
+    vi.useFakeTimers();
+    try {
+      const t = setup();
+      await t.servers.create("postgresql", "rb_x_pr1_main", signal, () => undefined, { createDatabases: true });
+      expect(t.sql.slice(2)).toEqual(created("rb_x_pr1_main", "CREATEDB"));
+      const fences = () => t.sql.filter((s) => s.includes("REVOKE ALL ON DATABASE %I FROM PUBLIC CASCADE")).length;
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(fences()).toBe(3);
+      // It covers the live runs' roles by name.
+      expect(t.sql.filter((s) => s.includes("WHERE r.rolname IN ('rb_x_pr1_main') LOOP"))).toHaveLength(3);
+      // The fence goes to the admin connection, never to the run's role.
+      expect(t.admins.every((a) => a.password === PW)).toBe(true);
+      await t.servers.drop("postgresql", "rb_x_pr1_main");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(fences()).toBe(3);
+      expect(t.sql.slice(-dropped("rb_x_pr1_main").length)).toEqual(dropped("rb_x_pr1_main"));
+
+      // Without the option: no CREATEDB and no fence.
+      const plain = setup();
+      await plain.servers.create("postgresql", "rb_x_pr2_main", signal, () => undefined);
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(plain.sql.some((s) => s.includes("FROM PUBLIC CASCADE"))).toBe(false);
+      expect(plain.sql.some((s) => / CREATEDB /.test(s))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("refuses to stop a server a running check uses; stops it otherwise", async () => {
     const t = setup();
     await t.servers.create("postgresql", "rb_x_pr1_main", signal, () => undefined);
@@ -242,12 +314,8 @@ describe("database servers (bot side)", () => {
   it("at start drops the rb_ databases and roles runs left behind, and nothing else", async () => {
     const t = setup();
     await t.servers.dropLeftovers();
-    expect(t.sql.filter((s) => s.includes("DROP"))).toEqual([
-      "reviewbot-postgresql DROP DATABASE IF EXISTS rb_acme_app_pr1_main WITH (FORCE);",
-      "reviewbot-postgresql DROP ROLE IF EXISTS rb_acme_app_pr1_main;",
-      "reviewbot-postgresql DROP DATABASE IF EXISTS rb_acme_app_pr2_e2e_main WITH (FORCE);",
-      "reviewbot-postgresql DROP ROLE IF EXISTS rb_acme_app_pr2_e2e_main;",
-    ]);
+    // dropSql: with the databases each role made, found by owner.
+    expect(t.sql.slice(1)).toEqual([...dropped("rb_acme_app_pr1_main"), ...dropped("rb_acme_app_pr2_e2e_main")]);
     const stopped = setup({ status: "absent" });
     await stopped.servers.dropLeftovers();
     expect(stopped.sql).toEqual([]);
@@ -264,6 +332,9 @@ describe("database servers (bot side)", () => {
     expect(url).not.toContain("secret-admin");
     expect(url).not.toContain("me:");
     expect(t.servers.views()[0].state).toBe("external");
+    // Dropped there too, with the databases its role made.
+    await t.servers.drop("postgresql", "rb_x_pr1_main");
+    expect(t.sql.slice(-dropped("rb_x_pr1_main").length)).toEqual(dropped("rb_x_pr1_main", "db.internal"));
   });
 });
 
@@ -311,6 +382,10 @@ describe("databases in the admin API (UI and MCP)", () => {
     a.upsertStage("acme/app", { id: "unit", kind: "command", databases: { main: "own" }, steps: [{ name: "x", run: "true" }] });
     expect(() => a.setDatabases("acme/app", [])).toThrow(/names database "main", which does not exist/);
     expect(() => a.setDatabases("acme/app", [{ id: "x", kind: "postgresql", env: [] }])).toThrow();
+    // createDatabases: off unless set, kept when set, a boolean only.
+    a.setDatabases("acme/app", [{ id: "main", kind: "postgresql", env: ["DATABASE_URL"], createDatabases: true }]);
+    expect(a.getRepo("acme/app").databases).toEqual([{ id: "main", kind: "postgresql", env: ["DATABASE_URL"], createDatabases: true }]);
+    expect(() => a.setDatabases("acme/app", [{ id: "main", kind: "postgresql", env: ["DATABASE_URL"], createDatabases: "yes" as never }])).toThrow();
   });
 
   it("stopping a server needs databases to be available and a known kind", async () => {

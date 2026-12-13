@@ -2,11 +2,13 @@ import { appendFileSync, readFileSync, rmSync, statSync } from "node:fs";
 import { hostname } from "node:os";
 import path from "node:path";
 import { updatesSchema, type Updates } from "../config/schema.js";
+import { DEFAULT_IMAGE } from "../env.js";
 import { errorMessage, sleep, writeFileAtomic } from "../util.js";
 import { cloneSpec, Docker, DockerError, recreate, socketRequest, splitRef, type ImageInfo, type PullProgress } from "./docker.js";
 import { FILES, inWindow, MAX_TEXT, parseRequest, parseSettings, readTail, type UpdaterStateName } from "./protocol.js";
 import { registryAuth } from "./registry.js";
 import { DATABASE_TICK_MS, DatabaseKeeper } from "./databases.js";
+import { LIMITS_TICK_MS, LimitsKeeper } from "./limits.js";
 
 /**
  * `reviewbot updater`: the self-updater, in its own container from the same image, with the Docker
@@ -193,7 +195,7 @@ export class UpdaterDaemon {
     this.handled = request.id;
     this.nextCheck = 0;
     if (request.action === "update") this.force = true;
-    this.log("info", `${request.action} requested from the admin UI`);
+    this.log("info", `${request.action} requested by ReviewBot`);
   }
 
   private async image(container: string): Promise<Image | null> {
@@ -450,7 +452,7 @@ export async function runUpdater(env: NodeJS.ProcessEnv = process.env): Promise<
     docker,
     stateDir,
     container,
-    defaultImage: env.REVIEWBOT_IMAGE || "ghcr.io/hakuhonoo/reviewbot:latest",
+    defaultImage: env.REVIEWBOT_IMAGE || DEFAULT_IMAGE,
     self: env.UPDATER_SELF ?? hostname(),
     auth: (repo) => registryAuth(configDir, repo),
     busy: async () => (await healthz(url)).busy,
@@ -476,6 +478,18 @@ export async function runUpdater(env: NodeJS.ProcessEnv = process.env): Promise<
         daemon.log("error", `databases: ${errorMessage(error)}`);
       }
       await sleep(DATABASE_TICK_MS);
+    }
+  })();
+  // The bot container's cores and memory (Helpers → Resources), in a loop of their own too.
+  const limits = new LimitsKeeper({ docker, stateDir, container, now: Date.now, log: (level, text) => daemon.log(level, text) });
+  void (async () => {
+    for (;;) {
+      try {
+        await limits.tick();
+      } catch (error) {
+        daemon.log("error", `limits: ${errorMessage(error)}`);
+      }
+      await sleep(LIMITS_TICK_MS);
     }
   })();
   for (;;) {

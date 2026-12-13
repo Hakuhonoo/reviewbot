@@ -1,7 +1,8 @@
-import { chownSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { chownSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { paths, type Env } from "../env.js";
+import { paths, repoFolder, type Env } from "../env.js";
 import { serialized } from "../util.js";
+import { ensureRepoCache } from "./repo-cache.js";
 import { run, runOk } from "./run.js";
 
 /** git's answer when a ref the fetch names does not exist on the remote. */
@@ -10,8 +11,7 @@ const MISSING_PULL_REF = /couldn't find remote ref refs\/pull\//;
 /** Clones, test-merge worktrees and their cleanup. git runs as the bot (root); the trees belong to the runner. */
 
 export function repoDir(env: Env, repo: string): string {
-  const [owner, name] = repo.toLowerCase().split("/");
-  return path.join(paths(env).repos, owner, name);
+  return repoFolder(paths(env).repos, repo);
 }
 
 function chownRecursive(target: string, uid: number, gid: number) {
@@ -59,7 +59,35 @@ async function testMergeIn(dir: string, repo: string, baseBranch: string, prNumb
   const head = (await runOk("git", ["rev-parse", `refs/remotes/pr/${prNumber}`], { cwd: dir })).trim();
   if (head !== sha) return { kind: "stale" };
   const baseSha = (await runOk("git", ["rev-parse", `refs/remotes/origin/${baseBranch}`], { cwd: dir })).trim();
-  return { ...(await mergeOnBase(dir, baseSha, sha, `ReviewBot test merge of #${prNumber} into ${baseBranch}`)), baseSha };
+  const merge = await mergeOnBase(dir, baseSha, sha, `ReviewBot test merge of #${prNumber} into ${baseBranch}`);
+  // Best effort: without the blobs only a step's git diff may fail, not the run.
+  if (merge.kind === "merge") await prefetchDiff(dir, baseSha, merge.mergeSha).catch(() => undefined);
+  return { ...merge, baseSha };
+}
+
+/**
+ * The clone is partial (`--filter=blob:none`): a blob nobody checked out yet is fetched when git
+ * first needs it. The runner cannot do that (no GitHub credentials, and the object store is root's:
+ * `could not fetch … from promisor remote`), so the bot fetches, while it builds the test merge, the
+ * blobs on both sides of every file the merge changes. Then a step's `git diff` against
+ * `REVIEWBOT_BASE_SHA` (contents, `--stat`, rename detection) needs nothing from the network.
+ * `--stat` reads every changed blob and prints little; git fetches them in one batch.
+ */
+export async function prefetchDiff(dir: string, baseSha: string, mergeSha: string): Promise<void> {
+  await runOk("git", ["-c", "diff.renames=true", "diff", "--stat", "--no-ext-diff", "--no-textconv", baseSha, mergeSha], { cwd: dir });
+}
+
+/** Next to a worktree: the files its test merge changes against the base (`REVIEWBOT_CHANGED_FILES`). */
+export const changedFilesPath = (tree: string) => `${tree}.changed-files`;
+
+/**
+ * The paths the test merge changes against its base (its first parent), one per line, relative to
+ * the repository root: added, modified and deleted files, and both paths of a rename
+ * (`--no-renames`), so a test-selection script also sees what was removed. Only trees are read.
+ */
+export async function changedFiles(dir: string, mergeSha: string): Promise<string[]> {
+  const out = await runOk("git", ["diff", "--name-only", "--no-renames", "-z", `${mergeSha}^1`, mergeSha], { cwd: dir });
+  return out.split("\0").filter(Boolean);
 }
 
 /**
@@ -76,7 +104,10 @@ export async function mergeOnBase(dir: string, base: string, head: string, messa
   return { kind: "merge", mergeSha };
 }
 
-/** A fresh worktree of `mergeSha`, owned by the runner user. */
+/**
+ * A fresh worktree of `mergeSha`, owned by the runner user, with the list of the files it changes
+ * next to it (changedFilesPath) and the repository's cache folder ready (src/core/repo-cache.ts).
+ */
 export async function addWorktree(env: Env, repo: string, name: string, mergeSha: string): Promise<string> {
   const dir = repoDir(env, repo);
   const tree = path.join(paths(env).worktrees, name);
@@ -85,14 +116,21 @@ export async function addWorktree(env: Env, repo: string, name: string, mergeSha
     await runOk("git", ["worktree", "prune"], { cwd: dir });
     mkdirSync(paths(env).worktrees, { recursive: true });
     await runOk("git", ["worktree", "add", "--detach", tree, mergeSha], { cwd: dir });
+    // Readable by the runner, written by the bot: the step cannot change what the next stage reads.
+    const files = await changedFiles(dir, mergeSha);
+    writeFileSync(changedFilesPath(tree), files.map((f) => `${f}\n`).join(""), { mode: 0o644 });
   });
   if (env.dropPrivileges) {
     chownRecursive(tree, env.runnerUid, env.runnerGid);
+    // The index (in the clone, root's) recorded the files' owner and ctime, which the chown changed:
+    // refreshed now, the runner's `git status` and `git diff` do not read every file again.
+    await run("git", ["update-index", "-q", "--refresh"], { cwd: tree });
     for (const d of [paths(env).npmCache, env.runnerHome]) {
       mkdirSync(d, { recursive: true });
       chownSync(d, env.runnerUid, env.runnerGid);
     }
   }
+  ensureRepoCache(env, repo);
   return tree;
 }
 
@@ -104,6 +142,7 @@ export function removeWorktree(env: Env, repo: string, tree: string): Promise<vo
 async function removeIn(dir: string, tree: string): Promise<void> {
   if (existsSync(dir)) await run("git", ["worktree", "remove", "--force", tree], { cwd: dir });
   rmSync(tree, { recursive: true, force: true });
+  rmSync(changedFilesPath(tree), { force: true });
 }
 
 /** Leftovers of runs interrupted by a restart. */

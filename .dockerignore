@@ -3,5 +3,8 @@ dist
 coverage
 .git
 deploy
+# The installer is in the image (tests compare it with the one the admin UI makes).
+!deploy/install-reviewbot.ps1
+!deploy/allow-remote-debugging.ps1
 *.env
 .env

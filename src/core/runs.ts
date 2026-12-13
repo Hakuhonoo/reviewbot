@@ -7,7 +7,8 @@ import type { StageState } from "./scheduler.js";
 export type RunStatus = "running" | "merged" | "passed" | "failed" | "error" | "cancelled" | "superseded" | "stale" | "conflict" | "requeued";
 
 /** One step of a command stage, for the UI. */
-export type StepRun = { name: string; state: StageState; startedAt?: number; finishedAt?: number };
+/** `cpuMs`: the processor time its processes used (Linux only), once it ended. */
+export type StepRun = { name: string; state: StageState; startedAt?: number; finishedAt?: number; cpuMs?: number };
 
 /** How far an AI review got, for the UI. Lines count the batch diffs (what the model must read). */
 export type ReviewProgress = {
@@ -28,6 +29,11 @@ export type ReviewProgress = {
   retry?: { batches: number; lines: number };
   /** The rest of a review: batches already reviewed earlier in the run (batchesDone counts them). */
   earlier?: number;
+  /**
+   * Who reviewed each batch, once it is done (by provider name): with a review order of more than one
+   * provider, and the providers that could not review it first, with why. Batch order.
+   */
+  reviewedBy?: { batch: number; provider: string; handedOver?: { provider: string; reason: string }[] }[];
   verdict?: string;
   blocking?: number;
   comments?: number;
@@ -38,7 +44,9 @@ export type StageRun = {
   id: string;
   name: string;
   kind: string;
-  mode: "sync" | "async";
+  /** The stage's group (src/core/scheduler.ts). Runs from before groups have `mode` instead. */
+  group?: number;
+  mode?: "sync" | "async";
   state: StageState;
   description: string;
   startedAt?: number;
@@ -46,10 +54,84 @@ export type StageRun = {
   steps?: StepRun[];
   review?: ReviewProgress;
   /**
-   * An incremental retry's first part of a review stage (its batches that failed last time), once the
-   * rest runs: startedAt and finishedAt are then the rest's.
+   * Runs of earlier versions only: an incremental retry's first part of a review stage (its batches
+   * that failed last time), once the rest ran apart (startedAt and finishedAt are then the rest's).
+   * A review now goes on with its other batches in the same stage run.
    */
   firstPart?: { startedAt: number; finishedAt: number; batches: number };
+  /** A command stage: when it got its room here (src/core/stage-slots.ts); it waited from startedAt until then. */
+  slotAt?: number;
+  /** A command stage that went to a helper (src/helpers/); `fellBack`: why it then ran here after all. */
+  where?: { helperId: string; helper: string; fellBack?: string };
+  /** A command stage: the most memory its processes took together, in MB (Linux only). */
+  peakMemoryMb?: number;
+  /** A stage split into shards (src/core/shards.ts): how it was split, and each shard. */
+  split?: SplitRun;
+  shards?: ShardRun[];
+};
+
+/** How a stage was split, for the UI. */
+export type SplitRun = {
+  /** Test files listed, and of them without a learned time (counted at the median). */
+  files: number;
+  newFiles: number;
+  /** When the shards should all end, ms after the stage started. */
+  plannedMs: number;
+  /** Places it could have used and did not (their setup costs more than they save). */
+  unused: number;
+  /** The time a file without a learned time counted (the median of the known ones), ms. */
+  medianMs?: number;
+  /**
+   * What the plan counted on, per machine: the rooms free there when the stage started, its speed
+   * (time there / time here), its setup and sending its files; `measured`: how many earlier shards
+   * there it learned from (0: guessed). `cores`: its cores; `wants`: the cores one shard of the
+   * stage keeps busy there; `busy`: the cores the stages running there kept busy when the stage
+   * started; `alpha`: how steeply its tests slow down once more is wanted than it has (src/core/shards.ts).
+   * Runs from before the cores were counted have `crowd` (a slowdown per other shard or stage) instead.
+   */
+  places?: { where: string; helperId?: string; rooms: number; factor: number; setupMs: number; sendMs: number | null; waitMs?: number; measured: number; cores?: number; wants?: number; busy?: number; alpha?: number; crowd?: number }[];
+  /** The layouts the plan weighed, best first (the chosen one first): shards per place (by key: `here`, `helper:<id>`), when it would end, the slowdown at each place. */
+  layouts?: { counts: Record<string, number>; finishMs: number; slowdown: Record<string, number>; chosen?: true }[];
+  /**
+   * Planned together with the other split stages of its group (src/core/shards.ts planGroup): their
+   * ids, when the group's last shard should end (ms after the stages started), and the layouts the
+   * plan weighed: each stage's shards per place, when each stage and the group would end.
+   */
+  group?: { stages: string[]; plannedMs: number; layouts: { counts: Record<string, Record<string, number>>; finishMs: number; ends: Record<string, number>; chosen?: true }[] };
+};
+
+/** One shard of a split stage, for the UI. */
+export type ShardRun = {
+  /** 1-based; the shard's log is the stream `<stage id>--<index>`. */
+  index: number;
+  state: StageState;
+  description: string;
+  /** Its part of the tests (0..1) and its test files. */
+  share: number;
+  files: number;
+  /** When it should end, ms after the stage started. */
+  plannedMs: number;
+  /** On a helper; `fellBack`: why it then ran here after all. */
+  where?: { helperId: string; helper: string; fellBack?: string };
+  startedAt?: number;
+  /** Here: when it got its room. */
+  slotAt?: number;
+  finishedAt?: number;
+  steps?: StepRun[];
+  /** Measured: sending its files and preparing on a helper, its setup steps, its tests. */
+  sendMs?: number;
+  setupMs?: number;
+  testsMs?: number;
+  /** The shards and stages running at its place during its tests, itself included (1: alone). Older runs only. */
+  load?: number;
+  /** The cores wanted at its place during its tests, its own included, and the place's cores. */
+  wanted?: number;
+  cores?: number;
+  /** The processor time of its tests, ms (Linux only). */
+  cpuMs?: number;
+  /** The cores it was given (`REVIEWBOT_SHARD_CPUS`). */
+  cpus?: number;
+  peakMemoryMb?: number;
 };
 
 /**
@@ -85,6 +167,12 @@ export type RunRecord = {
   /** Why it ended this way (merged, which stage failed, merge refused because ...). */
   outcome: string;
   stages: StageRun[];
+  /**
+   * Which check of this pull request it is, over all its commits: 1 for the first. A run whose commit
+   * was replaced before it started (`stale`) has none. Kept in the run, so it stays when older runs
+   * leave the history.
+   */
+  attempt?: number;
   /**
    * The run's databases (made before the first stage, dropped after the last), for the timeline;
    * absent when it has none. Stages with their own databases show them in their own lane.
@@ -133,6 +221,38 @@ export class RunStore extends EventEmitter {
       }
       this.runs.set(run.id, run);
     }
+    // Runs from before attempts were counted get theirs once, in the order they started.
+    const counted = new Map<string, number>();
+    for (const run of [...this.runs.values()].sort((a, b) => a.startedAt - b.startedAt)) {
+      if (run.status === "stale") continue;
+      const key = `${run.repo.toLowerCase()}#${run.number}`;
+      if (run.attempt === undefined) {
+        run.attempt = (counted.get(key) ?? 0) + 1;
+        writeFileAtomic(path.join(runsDir, `${run.id}.json`), JSON.stringify(run, null, 2));
+      }
+      counted.set(key, Math.max(counted.get(key) ?? 0, run.attempt));
+    }
+  }
+
+  /**
+   * The numbered checks of a pull request the history keeps, oldest first: only what tells them
+   * apart (the run page's list of earlier checks), not whole run records.
+   */
+  attempts(repo: string, number: number): { id: string; attempt: number; sha: string; status: RunStatus; startedAt: number }[] {
+    const out: { id: string; attempt: number; sha: string; status: RunStatus; startedAt: number }[] = [];
+    for (const r of this.runs.values()) {
+      if (r.number === number && r.attempt && r.repo.toLowerCase() === repo.toLowerCase()) out.push({ id: r.id, attempt: r.attempt, sha: r.sha, status: r.status, startedAt: r.startedAt });
+    }
+    return out.sort((a, b) => a.attempt - b.attempt);
+  }
+
+  /** The attempt of the next check of a pull request: one more than its highest so far. */
+  nextAttempt(repo: string, number: number): number {
+    let highest = 0;
+    for (const run of this.runs.values()) {
+      if (run.number === number && run.repo.toLowerCase() === repo.toLowerCase() && run.attempt) highest = Math.max(highest, run.attempt);
+    }
+    return highest + 1;
   }
 
   static newId(repo: string, number: number, sha: string): string {

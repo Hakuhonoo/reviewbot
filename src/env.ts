@@ -28,6 +28,12 @@ export type Env = {
   dropPrivileges: boolean;
   /** A PostgreSQL server of your own (an admin URL): then the updater starts none (see src/core/databases.ts). */
   postgresqlUrl: string;
+  /** The TLS port helpers connect to (src/helpers/listener.ts); 0 turns it off. */
+  helperPort: number;
+  /** The port that one is published on, on this computer (deploy/docker-compose.yml): the Add helper dialog fills it in. */
+  helperPublicPort: number;
+  /** The image this ReviewBot runs, without its tag: helpers run the same one, at this version (REVIEWBOT_IMAGE). */
+  image: string;
 };
 
 export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
@@ -54,7 +60,21 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
     version: source.REVIEWBOT_VERSION || "dev",
     dropPrivileges: source.REVIEWBOT_DROP_PRIVILEGES !== "0" && typeof process.getuid === "function" && process.getuid() === 0,
     postgresqlUrl: source.REVIEWBOT_POSTGRESQL_URL || "",
+    helperPort: num("REVIEWBOT_HELPER_PORT", 8081),
+    helperPublicPort: num("REVIEWBOT_HELPER_PUBLIC_PORT", 8481),
+    image: imageRepo(source.REVIEWBOT_IMAGE || DEFAULT_IMAGE),
   };
+}
+
+/** The image when REVIEWBOT_IMAGE does not name one. */
+export const DEFAULT_IMAGE = "ghcr.io/hakuhonoo/reviewbot:latest";
+
+/** An image reference without its tag or digest (`registry:5000/owner/name:tag` → `registry:5000/owner/name`). */
+export function imageRepo(ref: string): string {
+  const noDigest = ref.split("@")[0];
+  const slash = noDigest.lastIndexOf("/");
+  const colon = noDigest.lastIndexOf(":");
+  return colon > slash ? noDigest.slice(0, colon) : noDigest;
 }
 
 /** Secret values that must never appear in anything ReviewBot posts or shows. */
@@ -76,6 +96,12 @@ export function redactSecrets(text: string, secrets: readonly string[]): string 
   return out;
 }
 
+/** A repository's folder under `root`: `<root>/<owner>/<name>`, lower case (GitHub names ignore case). */
+export function repoFolder(root: string, repo: string): string {
+  const [owner, name] = repo.toLowerCase().split("/");
+  return path.join(root, owner, name);
+}
+
 export const paths = (env: Env) => ({
   config: path.join(env.dataDir, "config.json"),
   password: path.join(env.dataDir, "admin-password.json"),
@@ -86,10 +112,23 @@ export const paths = (env: Env) => ({
   databasePassword: path.join(env.dataDir, "database-password"),
   /** Measured memory of AI review batches per provider kind and model (src/core/review-memory.ts). */
   reviewMemory: path.join(env.dataDir, "review-memory.json"),
+  /** Measured time and memory of command stages per repository and stage (src/core/stage-stats.ts). */
+  stageStats: path.join(env.dataDir, "stage-stats.json"),
+  shardStats: path.join(env.dataDir, "shard-stats.json"),
+  /** The helpers paired with this ReviewBot: their names and token hashes (src/helpers/store.ts). */
+  helpers: path.join(env.dataDir, "helpers.json"),
+  /** The key and self-signed certificate of the helpers' TLS port (src/helpers/tls.ts). */
+  helperTls: path.join(env.dataDir, "helper-tls"),
+  /** On a helper: the ReviewBot it belongs to and its token (src/helpers/agent.ts). */
+  helperState: path.join(env.dataDir, "helper.json"),
+  /** Present: this ReviewBot works as a helper of another one (src/helpers/mode.ts). */
+  helperMode: path.join(env.dataDir, "helper-mode.json"),
   runs: path.join(env.dataDir, "runs"),
   logs: path.join(env.dataDir, "logs"),
   repos: path.join(env.workDir, "repos"),
   worktrees: path.join(env.workDir, "worktrees"),
   reviews: path.join(env.workDir, "review"),
   npmCache: path.join(env.workDir, "cache", "npm"),
+  /** One cache folder per repository, kept across runs and updates (src/core/repo-cache.ts). */
+  repoCaches: path.join(env.workDir, "cache", "repos"),
 });

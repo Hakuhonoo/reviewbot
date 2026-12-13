@@ -81,8 +81,8 @@ function batchFile(dir: string, lines: string[]) {
 describe("AI provider configuration", () => {
   it("rejects a provider without the address its kind requires, a missing default and a stage with an unknown provider", () => {
     const local = { id: "local", name: "Local", kind: "test-local", model: "m" };
-    expect(() => parseConfig({ settings: { aiProviders: [local], defaultAiProvider: "local" } })).toThrow(/needs its address/);
-    expect(() => parseConfig({ settings: { defaultAiProvider: "nope" } })).toThrow(/default AI provider "nope" does not exist/);
+    expect(() => parseConfig({ settings: { aiProviders: [local], aiProviderOrder: ["local"] } })).toThrow(/needs its address/);
+    expect(() => parseConfig({ settings: { aiProviderOrder: ["nope"] } })).toThrow(/review order names AI provider "nope", which does not exist/);
     expect(() => parseConfig({ repos: [{ repo: "acme/app", stages: [{ id: "r", kind: "ai-review", provider: "gpt" }] }] })).toThrow(/uses AI provider "gpt"/);
   });
 });
@@ -113,7 +113,7 @@ describe("stored API keys", () => {
     const listed = JSON.stringify(admin.listAiProviders());
     expect(listed).not.toContain("sk-proj-abcdef123456");
     expect(admin.listAiProviders().providers.find((p) => p.id === "gpt")).toMatchObject({ installed: true, key: { set: true, hint: "3456" } });
-    expect(() => admin.deleteAiProvider("other")).toThrow(/default/);
+    expect(() => admin.deleteAiProvider("other")).toThrow(/review order/);
     admin.addRepo({ repo: "acme/app", stages: [{ id: "review", kind: "ai-review", provider: "gpt" }] });
     expect(() => admin.deleteAiProvider("gpt")).toThrow(/used by acme\/app review/);
     expect(() => admin.setAiProviderKey("nope", "x")).toThrow(/No AI provider/);
@@ -345,8 +345,8 @@ describe("review by an API model", () => {
   it("a hosted provider without a stored key does not run: an error, never a merge", async () => {
     const dir = tmp();
     const ctx = context(dir);
-    ctx.settings = settingsSchema.parse({ aiProviders: [provider()], defaultAiProvider: "gpt" });
-    const outcome = await runReviewStage(ctx, { id: "review", kind: "ai-review", mode: "async", enabled: true, provider: "", model: "", instructions: "", batchLines: 1500, skip: [], lockfileCheck: false, timeoutMinutes: 1 });
+    ctx.settings = settingsSchema.parse({ aiProviders: [provider()], aiProviderOrder: ["gpt"] });
+    const outcome = await runReviewStage(ctx, { id: "review", kind: "ai-review", group: 1, enabled: true, provider: "", model: "", instructions: "", batchLines: 1500, skip: [], lockfileCheck: false, timeoutMinutes: 1 });
     expect(outcome.state).toBe("error");
     expect(outcome.description).toMatch(/no API key for Test API/);
   });

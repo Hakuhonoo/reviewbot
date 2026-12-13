@@ -20,6 +20,6 @@ describe("OpenAI-compatible provider module", () => {
 
   it("needs its address", () => {
     const local = { id: "local", name: "Ollama", kind: "openai-compatible", model: "qwen2.5-coder" };
-    expect(() => parseConfig({ settings: { aiProviders: [local], defaultAiProvider: "local" } })).toThrow(/needs its address/);
+    expect(() => parseConfig({ settings: { aiProviders: [local], aiProviderOrder: ["local"] } })).toThrow(/needs its address/);
   });
 });

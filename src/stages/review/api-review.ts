@@ -37,6 +37,11 @@ export type ApiBatchInput = {
   batches: number;
   /** Tests only: shorter rate-limit waits. */
   rateLimitWaits?: { first: number; max: number };
+  /**
+   * Another provider of the review order can take this batch: a rate limit is not waited out, the
+   * batch is returned at once as `unavailable` (the last provider of the order waits as before).
+   */
+  canHandOver?: boolean;
 };
 
 export function guidance(tree: string): string {
@@ -169,13 +174,9 @@ export async function apiReviewBatch(ctx: StageContext, input: ApiBatchInput, fe
     let problem: string;
     try {
       const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(input.timeoutMinutes * 60_000)]);
-      const answer = await completeWaitingOutLimits(
-        ctx,
-        `batch ${input.batch.index}`,
-        () => complete({ provider: input.provider, key: input.key, model: input.model, system: API_SYSTEM_PROMPT, user, signal }, fetchImpl),
-        signal,
-        input.rateLimitWaits
-      );
+      const send = () => complete({ provider: input.provider, key: input.key, model: input.model, system: API_SYSTEM_PROMPT, user, signal }, fetchImpl);
+      // With another provider to hand the batch to, a rate limit is not waited out (see canHandOver).
+      const answer = input.canHandOver ? await send() : await completeWaitingOutLimits(ctx, `batch ${input.batch.index}`, send, signal, input.rateLimitWaits);
       const json = extractJson(answer.text) as Record<string, unknown> | null;
       if (!answer.complete) problem = `the answer was cut off (${answer.finishReason})`;
       else if (!json) problem = "the answer was not JSON";
@@ -188,6 +189,13 @@ export async function apiReviewBatch(ctx: StageContext, input: ApiBatchInput, fe
         problem = "the model answered not_reviewed";
       }
     } catch (error) {
+      if (error instanceof RateLimited && input.canHandOver && !ctx.signal.aborted) {
+        const reason = ctx.redact(error.message);
+        ctx.log(`batch ${input.batch.index}: ${reason}; handing it to the next provider of the review order
+`);
+        attempts.push({ verdict: "not_reviewed", blockingIssues: 0, summary: `Batch ${input.batch.index}: ${reason}.`, comments: [] });
+        return { batch: input.batch, review: mergeAttempts(attempts), fullyRead: false, unavailable: { reason, retryAfterMs: error.retryAfterMs } };
+      }
       problem = ctx.signal.aborted ? "cancelled" : errorMessage(error);
     }
     ctx.log(`batch ${input.batch.index}: attempt ${attempt}: ${ctx.redact(problem)}\n`);

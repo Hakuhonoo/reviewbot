@@ -152,7 +152,19 @@ export function startWebServer(deps: WebDeps): Server {
 
     if (pathname === "/healthz") {
       const status = admin.status();
-      return send(res, 200, { ok: true, version: env.version, busy: status.running.length > 0, running: status.running.length, paused: status.paused, waiting: status.waiting.length });
+      // In helper mode: busy while it runs a stage (the updater waits), and whether it joined or its key was
+      // refused (the installer waits for it). Not the error text: this route needs no sign-in.
+      const helper = admin.helperModeStatus();
+      const busy = status.running.length > 0 || (helper?.running.length ?? 0) > 0;
+      return send(res, 200, {
+        ok: true,
+        version: env.version,
+        busy,
+        running: status.running.length,
+        paused: status.paused,
+        waiting: status.waiting.length,
+        ...(helper ? { helper: { paired: helper.paired, state: helper.state, refused: helper.refused } } : {}),
+      });
     }
 
     if (pathname === "/webhook" && method === "POST") return webhook(req, res);
@@ -252,6 +264,12 @@ export function startWebServer(deps: WebDeps): Server {
       if (!Number.isInteger(hours) || hours < 1 || hours > 24 * 90) throw new HttpError(400, "hours must be a whole number from 1 to 2160");
       return send(res, 200, admin.runStats(hours));
     }
+    if (route === "/attempts" && method === "GET") {
+      const number = Number(url.searchParams.get("number"));
+      const repo = url.searchParams.get("repo") || "";
+      if (!repo || !Number.isInteger(number) || number < 1) return send(res, 400, { error: "repo and number are required" });
+      return send(res, 200, admin.prAttempts(repo, number));
+    }
     let m = route.match(/^\/runs\/([\w.-]+)$/);
     if (m && method === "GET") return send(res, 200, admin.getRun(m[1]));
     m = route.match(/^\/runs\/([\w.-]+)\/logs\/([\w.-]+)$/);
@@ -267,6 +285,10 @@ export function startWebServer(deps: WebDeps): Server {
       const { repo, number } = await readJsonBody(req);
       return send(res, 200, { message: await admin.rerun(String(repo), Number(number)) });
     }
+    if (route === "/prs/move" && method === "POST") {
+      const { repo, number, position } = await readJsonBody(req);
+      return send(res, 200, { message: admin.move(String(repo), Number(number), Number(position)) });
+    }
     if (route === "/prs/cancel" && method === "POST") {
       const { repo, number } = await readJsonBody(req);
       return send(res, 200, { message: admin.cancel(String(repo), Number(number)) });
@@ -280,6 +302,8 @@ export function startWebServer(deps: WebDeps): Server {
       admin.removeRepo(decodeURIComponent(m[1]));
       return send(res, 200, { ok: true });
     }
+    m = route.match(/^\/repos\/([^/]+\/[^/]+)\/stages\/([\w.-]+)\/learned$/);
+    if (m && method === "GET") return send(res, 200, admin.shardLearned(decodeURIComponent(m[1]), m[2]));
     m = route.match(/^\/repos\/([^/]+\/[^/]+)\/databases\/detect$/);
     if (m && method === "POST") return send(res, 200, await admin.detectDatabases(decodeURIComponent(m[1])));
     if (route === "/databases" && method === "GET") return send(res, 200, admin.listDatabaseServers());
@@ -287,8 +311,23 @@ export function startWebServer(deps: WebDeps): Server {
     if (m && method === "POST") return send(res, 200, admin.stopDatabaseServer(m[1]));
     if (route === "/updater" && method === "GET") return send(res, 200, admin.getUpdater());
     if (route === "/updater/actions" && method === "POST") return send(res, 200, admin.updaterAction(String((await readJsonBody(req)).action ?? "")));
+    if (route === "/helpers" && method === "GET") return send(res, 200, admin.listHelpers());
+    if (route === "/helper-mode" && method === "GET") return send(res, 200, admin.helperMode());
+    if (route === "/helper-mode" && method === "POST") return send(res, 200, await admin.enterHelperMode(await readJsonBody(req)));
+    if (route === "/helper-mode" && method === "DELETE") return send(res, 200, admin.leaveHelperMode());
+    if (route === "/helpers/check-address" && method === "POST") return send(res, 200, await admin.checkHelperAddress(await readJsonBody(req)));
+    if (route === "/helpers/codes" && method === "POST") return send(res, 200, admin.createHelperCode(await readJsonBody(req)));
+    if (route === "/helpers/install" && method === "GET") {
+      const file = admin.helperInstallFile(Object.fromEntries(url.searchParams));
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "content-disposition": `attachment; filename="${file.filename}"` });
+      return res.end(file.content);
+    }
+    m = route.match(/^\/helpers\/([a-f0-9]{12})$/);
+    if (m && method === "PUT") return send(res, 200, admin.updateHelper(m[1], await readJsonBody(req)));
+    if (m && method === "DELETE") return send(res, 200, admin.removeHelper(m[1]));
     if (route === "/ai" && method === "GET") return send(res, 200, admin.listAiProviders());
     if (route === "/ai/providers" && method === "POST") return send(res, 200, admin.upsertAiProvider(await readJsonBody(req)));
+    if (route === "/ai/order" && method === "PUT") return send(res, 200, admin.setAiProviderOrder((await readJsonBody(req)).order));
     if (route === "/ai/default" && method === "PUT") return send(res, 200, admin.setDefaultAiProvider(String((await readJsonBody(req)).id ?? "")));
     m = route.match(/^\/ai\/providers\/([a-z0-9-]+)$/);
     if (m && method === "DELETE") return send(res, 200, admin.deleteAiProvider(m[1]));
@@ -351,6 +390,15 @@ export function startWebServer(deps: WebDeps): Server {
     tokens.on("change", onTokens);
     admin.updater.on("change", onUpdater);
     admin.databases?.on("change", onDatabases);
+    // A helper paired, reported a change, or was paused or removed: Helpers is live.
+    let helpersPending: NodeJS.Timeout | null = null;
+    const onHelpers = () => {
+      helpersPending ??= setTimeout(() => {
+        helpersPending = null;
+        sendEvent("helpers", admin.listHelpers());
+      }, 300);
+    };
+    admin.helperStore?.on("change", onHelpers);
     const heartbeat = setInterval(() => {
       res.write(": ping\n\n");
       // The session may end (logout, password change) while the stream is open.
@@ -367,6 +415,8 @@ export function startWebServer(deps: WebDeps): Server {
       tokens.off("change", onTokens);
       admin.databases?.off("change", onDatabases);
       admin.updater.off("change", onUpdater);
+      admin.helperStore?.off("change", onHelpers);
+      if (helpersPending) clearTimeout(helpersPending);
     });
   }
 

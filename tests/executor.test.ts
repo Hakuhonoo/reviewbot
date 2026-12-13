@@ -1,4 +1,4 @@
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -9,10 +9,12 @@ import { RunStore, type RunRecord } from "../src/core/runs.js";
 import { loadEnv } from "../src/env.js";
 import { formatMarker, parseMarker, pathHash, workflowHash } from "../src/core/retry.js";
 import type { ReviewFocus, StageContext, StageOutcome } from "../src/stages/types.js";
+import { ReviewSlots } from "../src/core/review-slots.js";
+import { stageKey, StageStats } from "../src/core/stage-stats.js";
 
 const REPO = "acme/app";
 
-function repo(stages: { id: string; mode: "sync" | "async" }[], patch: Partial<RepoConfig> = {}): RepoConfig {
+function repo(stages: ({ id: string; mode: "sync" | "async" } | { id: string; group: number })[], patch: Partial<RepoConfig> = {}): RepoConfig {
   return repoSchema.parse({
     repo: REPO,
     stages: stages.map((s) => ({ ...s, kind: "command", steps: [{ name: "x", run: "true" }] })),
@@ -51,6 +53,9 @@ function setup(
     runs,
     redact: (t) => t.split("SECRET-VALUE").join("[redacted]"),
     requeue: (job, why) => requeued.push(`${job.number}:${why}`),
+    // Each test its own pool and statistics: what one test measured never orders another's stages.
+    stageSlots: new ReviewSlots(() => null),
+    stageStats: new StageStats(),
     stageRunner: (ctx, stage) => {
       started.push(stage.id);
       return behaviors[stage.id](ctx);
@@ -125,6 +130,23 @@ describe("job execution", () => {
     expect(run.status).toBe("merged");
   });
 
+  it("two parallel groups in a row: the second starts only when every stage of the first passed", async () => {
+    const a = gate();
+    const b = gate();
+    const t = setup({ a: a.behavior, b: b.behavior, c: pass, d: pass });
+    const done = executeJob(t.deps, repo([{ id: "a", group: 1 }, { id: "b", group: 1 }, { id: "c", group: 2 }, { id: "d", group: 2 }]), settings(), t.job, new AbortController().signal);
+    await tick();
+    expect(t.started).toEqual(["a", "b"]);
+    a.open();
+    await tick();
+    expect(t.started).toEqual(["a", "b"]);
+    b.open();
+    const run = await done;
+    expect(t.started).toEqual(["a", "b", "c", "d"]);
+    expect(run.stages.map((s) => s.group)).toEqual([1, 1, 2, 2]);
+    expect(run.status).toBe("merged");
+  });
+
   it("a failed sync stage: nothing after it runs", async () => {
     const t = setup({ e2e: failWith("Playwright failed"), checks: pass, "review": pass });
     const order = [{ id: "e2e", mode: "sync" as const }, { id: "checks", mode: "async" as const }, { id: "review", mode: "async" as const }];
@@ -149,18 +171,62 @@ describe("job execution", () => {
         return prefix.endsWith(":review") ? [{ pid: 42, uid: 1500, starttime: "1", command: "next-server (v15.5.28) SECRET-VALUE", tag: prefix }] : [];
       },
       stopAll: async () => [],
+      freePorts: async (ports) => {
+        calls.push(`free ${ports[0]}-${ports.at(-1)}`);
+        return [];
+      },
       busyPorts: async (ports) => {
         calls.push(`ports ${ports[0]}-${ports.at(-1)}`);
         return [];
       },
+      memoryByTag: () => new Map(),
     };
     const job = { ...t.job, slot: 1 };
     const run = await executeJob(t.deps, repo(FLOW, { incrementalRetries: false }), settings({ onFailure: "cancel" }), job, new AbortController().signal);
     expect(run.status).toBe("failed");
     expect(tags).toEqual({ checks: `1:${run.id}:checks`, review: `1:${run.id}:review` });
-    // The slot first (an earlier run's leftovers), its ports, each stage as it ends (the cancelled one too), the run last.
-    expect(calls).toEqual(["1:", "ports 30010-30019", `1:${run.id}:checks`, `1:${run.id}:review`, `1:${run.id}:`]);
+    // The slot first (an earlier run's leftovers), what holds its ports, the check of the ports, each
+    // stage as it ends (the cancelled one too), the run last, and its ports again for the next run.
+    expect(calls).toEqual(["1:", "free 30010-30019", "ports 30010-30019", `1:${run.id}:checks`, `1:${run.id}:review`, `1:${run.id}:`, "free 30010-30019"]);
     expect(t.runs.readLog(run.id, "review", 64 * 1024).text).toContain("stopped 1 process left running: 42 (next-server (v15.5.28) [redacted]");
+  });
+
+  it("an untagged leftover of runner on the slot's ports is stopped before the first stage, and the job log says so", async () => {
+    const t = setup({ checks: pass, review: pass, e2e: pass });
+    t.deps.processes = {
+      stopTagged: async () => [],
+      stopAll: async () => [],
+      freePorts: async (ports) => (ports[0] === 30000 ? [{ pid: 777, uid: 1500, starttime: "9", command: "next-server (v15.5.28) --secret SECRET-VALUE" }] : []),
+      busyPorts: async () => [],
+      memoryByTag: () => new Map(),
+    };
+    const run = await executeJob(t.deps, repo(FLOW), settings(), t.job, new AbortController().signal);
+    expect(t.started).toEqual(["checks", "review", "e2e"]);
+    expect(run.status).toBe("merged");
+    const jobText = t.runs.readLog(run.id, "job", 64 * 1024).text;
+    expect(jobText).toContain("stopped 1 process that still listened on the ports of slot 0: 777 (next-server (v15.5.28) --secret [redacted])");
+    expect(jobText).not.toContain("SECRET-VALUE");
+  });
+
+  it("a processor-time reading that fails never skips a stage's cleanup", async () => {
+    const t = setup({ checks: pass, review: pass, e2e: pass });
+    const stopped: string[] = [];
+    t.deps.processes = {
+      stopTagged: async (tag) => {
+        stopped.push(tag);
+        return [];
+      },
+      stopAll: async () => [],
+      freePorts: async () => [],
+      busyPorts: async () => [],
+      memoryByTag: () => new Map(),
+      cpuByTag: () => {
+        throw new Error("/proc could not be read");
+      },
+    };
+    const run = await executeJob(t.deps, repo(FLOW), settings(), t.job, new AbortController().signal);
+    expect(run.status).toBe("merged");
+    expect(stopped).toEqual(expect.arrayContaining([`0:${run.id}:checks`, `0:${run.id}:e2e`]));
   });
 
   it("a slot port still in use after the leftovers were stopped: an error naming the port and its process, no stage runs", async () => {
@@ -168,7 +234,9 @@ describe("job execution", () => {
     t.deps.processes = {
       stopTagged: async () => [],
       stopAll: async () => [],
+      freePorts: async () => [],
       busyPorts: async () => [{ port: 30001, pid: 10438, command: "next-server --token SECRET-VALUE" }],
+      memoryByTag: () => new Map(),
     };
     const run = await executeJob(t.deps, repo(FLOW), settings(), t.job, new AbortController().signal);
     expect(t.started).toEqual([]);
@@ -313,7 +381,7 @@ describe("job execution", () => {
   });
 
   it("a run where everything passed posts one short report: nothing about the stages that passed", async () => {
-    const verdict = { verdict: "approve" as const, blockingIssues: 0, summary: "Looks good.", comments: [{ path: "src/a.ts", line: 3, severity: "notice" as const, body: "Nit: name" }] };
+    const verdict = { verdict: "approve" as const, blockingIssues: 0, summary: "Looks good.", comments: [] };
     const t = setup({ checks: pass, "review": async () => ({ state: "success", description: "Approved (1 batch)", review: verdict }), e2e: pass });
     const run = await executeJob(t.deps, repo(FLOW), settings(), t.job, new AbortController().signal);
     expect(run.status).toBe("merged");
@@ -321,6 +389,17 @@ describe("job execution", () => {
     const [report] = t.reports;
     expect(report.body).toMatch(/^### ReviewBot: Merged\n\nCommit `head1` on `main` `base1`\n\n<!-- reviewbot-retry \{"wf":"[0-9a-f]{12}","f":\[\]\} -->$/);
     expect(run.reportPosted).toBe(true);
+  });
+
+  it("a review that passed still lists its non-blocking findings with their severity, and the run merges", async () => {
+    const verdict = { verdict: "approve" as const, blockingIssues: 0, summary: "Looks good.", comments: [{ path: "src/a.ts", line: 3, severity: "notice" as const, body: "Nit: name" }, { path: "src/b.ts", line: 5, severity: "low" as const, body: "Slow loop" }] };
+    const t = setup({ checks: pass, "review": async () => ({ state: "success", description: "Approved (1 batch)", review: verdict }), e2e: pass });
+    const run = await executeJob(t.deps, repo(FLOW), settings(), t.job, new AbortController().signal);
+    expect(run.status).toBe("merged");
+    const [report] = t.reports;
+    expect(report.body).toContain("### ReviewBot: Merged");
+    expect(report.body).toContain("#### ✅ review: approved · 2 non-blocking findings\n\n- `src/b.ts:5` **🔵 Low:** Slow loop\n- `src/a.ts:3` **⚪ Notice:** Nit: name");
+    expect(report.body).not.toContain("Not checked yet");
   });
 
   it("the report names only the failed stages, the findings of the failed review as one list and what was not checked", async () => {
@@ -444,6 +523,39 @@ describe("job execution", () => {
     expect(t.merged).toEqual([]);
   });
 
+  it("numbers the checks of a pull request over all its commits; a stale run takes no number", async () => {
+    const t = setup({ checks: failWith("x failed (exit 1)") });
+    const config = repo([{ id: "checks", mode: "sync" }]);
+    const first = await executeJob(t.deps, config, settings(), t.job, new AbortController().signal);
+    const stale = setup({ checks: pass }, { stale: true });
+    stale.deps.runs = t.runs;
+    const skipped = await executeJob(stale.deps, config, settings(), { ...t.job, sha: "head2" }, new AbortController().signal);
+    const second = await executeJob(t.deps, config, settings(), { ...t.job, sha: "head3" }, new AbortController().signal);
+    const other = await executeJob(t.deps, config, settings(), { ...t.job, number: 6 }, new AbortController().signal);
+    expect([first.attempt, skipped.attempt, second.attempt, other.attempt]).toEqual([1, undefined, 2, 1]);
+    expect(t.runs.get(skipped.id)!.attempt).toBeUndefined();
+  });
+
+  it("runs from before attempts were counted get theirs in the order they started; a kept number survives older runs leaving", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "reviewbot-attempts-"));
+    const runsDir = path.join(dir, "runs");
+    const write = (id: string, startedAt: number, extra: Partial<RunRecord> = {}) => {
+      const run = { id, repo: REPO, number: 5, sha: id, reason: "webhook", queuedAt: startedAt, startedAt, status: "failed", outcome: "", stages: [], ...extra };
+      mkdirSync(runsDir, { recursive: true });
+      writeFileSync(path.join(runsDir, `${id}.json`), JSON.stringify(run));
+    };
+    write("a", 1);
+    write("b", 2, { status: "stale" });
+    write("c", 3);
+    const runs = new RunStore(runsDir, path.join(dir, "logs"));
+    expect(["a", "b", "c"].map((id) => runs.get(id)!.attempt)).toEqual([1, undefined, 2]);
+    expect(runs.nextAttempt("ACME/app", 5)).toBe(3);
+    expect(runs.nextAttempt(REPO, 7)).toBe(1);
+    // Written back: once the first run is gone, the next check is still the third.
+    rmSync(path.join(runsDir, "a.json"));
+    expect(new RunStore(runsDir, path.join(dir, "logs")).nextAttempt(REPO, 5)).toBe(3);
+  });
+
   it("the base it checks against is the one the test merge was built on, and it merges when that is still the tip", async () => {
     const t = setup({ checks: pass }, { baseSha: "tip9016407", currentBaseSha: "tip9016407" });
     const run = await executeJob(t.deps, repo([{ id: "checks", mode: "sync" }]), settings(), t.job, new AbortController().signal);
@@ -475,18 +587,20 @@ describe("incremental retries", () => {
   const approve = { verdict: "approve" as const, blockingIssues: 0, summary: "ok", comments: [] };
   const blocking = { verdict: "request_changes" as const, blockingIssues: 1, summary: "a bug", comments: [{ path: "b.ts", line: 1, severity: "high" as const, body: "A bug" }] };
   const result = (index: number, file: string, ok: boolean) => ({ batch: { index, files: [file], estimatedLines: 10 }, review: ok ? approve : blocking, fullyRead: true });
-  /** A review of a.ts, b.ts, c.ts (one batch each) that finds a bug in the files of `bad`. */
+  /**
+   * A review of a.ts, b.ts, c.ts (one batch each) that finds a bug in the files of `bad`, like the real
+   * stage: with `focus.files`, those batches first, and the others only when they pass.
+   */
   function fakeReview(bad: string[]) {
     const calls: ReviewFocus[] = [];
     const behavior: Behavior = async (ctx) => {
       calls.push(ctx.focus ?? {});
-      const earlier = ctx.focus?.earlier ?? [];
       const all = [result(1, "a.ts", true), result(2, "b.ts", true), result(3, "c.ts", true)];
       const only = ctx.focus?.files;
-      const todo = only ? all.filter((r) => only.has(pathHash(r.batch.files[0]))) : all.filter((r) => !earlier.some((e) => e.batch.index === r.batch.index));
-      const results = todo.map((r) => result(r.batch.index, r.batch.files[0], !bad.includes(r.batch.files[0])));
-      if (only) ctx.detail({ review: { batches: 3, batchesDone: todo.length, reviewing: [], lines: 30, linesRead: 10 * todo.length, files: 3, skippedFiles: 0, retry: { batches: todo.length, lines: 10 * todo.length } } });
-      const batches = only ? results : [...earlier, ...results].sort((x, y) => x.batch.index - y.batch.index);
+      const judge = (r: (typeof all)[number]) => result(r.batch.index, r.batch.files[0], !bad.includes(r.batch.files[0]));
+      const first = only ? all.filter((r) => only.has(pathHash(r.batch.files[0]))).map(judge) : [];
+      const firstFails = first.some((r) => r.review.verdict !== "approve");
+      const batches = firstFails ? first : all.map(judge);
       const failed = batches.some((r) => r.review.verdict !== "approve");
       return { state: failed ? "failure" : "success", description: failed ? "Changes requested · 1 blocking" : "Approved", review: failed ? blocking : approve, batches };
     };
@@ -506,59 +620,56 @@ describe("incremental retries", () => {
     });
   });
 
-  it("the next run checks first only what failed; when that still fails, nothing else runs and nothing merges", async () => {
+  it("the next run runs the stages in their groups, as a full run; only the review puts its failed batch first", async () => {
     const config = mixed();
     const first = setup({ install: pass, unit: failWith("x failed (exit 1)"), review: fakeReview(["b.ts"]).behavior, e2e: pass });
     await executeJob(first.deps, config, settings(), first.job, new AbortController().signal);
     const review = fakeReview(["b.ts"]);
     const t = setup({ install: pass, unit: pass, review: review.behavior, e2e: pass }, { lastReport: first.reports[0].body });
     const run = await executeJob(t.deps, config, settings(), t.job, new AbortController().signal);
-    // install runs again: the failed unit stage may need what it prepares.
+    // As a full run: install, then unit beside the review; the review checks its failed batch first.
     expect(t.started).toEqual(["install", "unit", "review"]);
+    expect(review.calls).toHaveLength(1);
     expect([...review.calls[0].files!]).toEqual([pathHash("b.ts")]);
     expect(run.status).toBe("failed");
-    expect(run.stages.find((s) => s.id === "e2e")!.state).toBe("skipped");
-    expect(t.last("e2e")).toMatch(/=failure:/);
+    expect(run.stages.map((s) => s.state)).toEqual(["success", "success", "failure", "skipped"]);
     expect(t.merged).toEqual([]);
-    // Fixed: unit. Left: batch 2 of the review; the next run starts with it alone.
+    // Fixed: unit. Left: batch 2 of the review, which the next run's review checks first.
     expect(parseMarker(t.reports[0].body)!.failed).toEqual([{ stage: "review", batch: 2, files: [pathHash("b.ts")] }]);
   });
 
-  it("once what failed passes, the rest runs on the same head, and only then does it merge", async () => {
+  it("a failed command stage holds back neither the stages of its own group nor those of the groups before it", async () => {
+    const config = grouped();
+    const marker = formatMarker({ workflow: workflowHash(config, settings()), failed: [{ stage: "e2e" }] });
+    const review = fakeReview([]);
+    const t = setup({ setup: pass, review: slow(review.behavior), unit: pass, lint: pass, e2e: pass }, { lastReport: `### ReviewBot: x\n\n${marker}` });
+    const run = await executeJob(t.deps, config, settings(), t.job, new AbortController().signal);
+    // The review runs beside the setup, as in a full run, not after e2e.
+    expect(t.started).toEqual(["setup", "review", "unit", "lint", "e2e"]);
+    expect(review.calls).toEqual([{}]);
+    const at = (id: string) => run.stages.find((s) => s.id === id)!;
+    expect(at("review").finishedAt!).toBeLessThanOrEqual(at("unit").startedAt!);
+    expect(run.status).toBe("merged");
+  });
+
+  it("once the failed batch passes, the review goes on with its others in the same stage run, and the run merges", async () => {
     const config = mixed();
     const first = setup({ install: pass, unit: pass, review: fakeReview(["b.ts"]).behavior, e2e: pass });
     await executeJob(first.deps, config, settings(), first.job, new AbortController().signal);
     expect(parseMarker(first.reports[0].body)!.failed).toEqual([{ stage: "review", batch: 2, files: [pathHash("b.ts")] }]);
     const review = fakeReview([]);
     const t = setup({ install: pass, unit: pass, review: review.behavior, e2e: pass }, { lastReport: first.reports[0].body });
-    // What the UI sees of the review stage at every save.
-    const seen: { state: string; startedAt?: number; finishedAt?: number; firstPart?: unknown }[] = [];
-    let installStarted = 0;
-    t.runs.on("run", (r: RunRecord) => {
-      const s = r.stages.find((x) => x.id === "review");
-      if (s) seen.push({ state: s.state, startedAt: s.startedAt, finishedAt: s.finishedAt, firstPart: s.firstPart && { ...s.firstPart } });
-      installStarted ||= r.stages.find((x) => x.id === "install")?.startedAt ?? 0;
-    });
     const run = await executeJob(t.deps, config, settings(), t.job, new AbortController().signal);
-    // The first part is closed and kept apart; the rest is a part of its own, started with the other stages.
-    const firstRun = seen.find((s) => s.state === "running")!;
-    const between = seen.findIndex((s, i) => s.state === "pending" && seen.slice(0, i).some((x) => x.state === "running"));
-    expect(seen[between]).toMatchObject({ state: "pending", startedAt: undefined, finishedAt: undefined });
-    const stage = run.stages.find((s) => s.id === "review")!;
-    expect(stage.firstPart).toMatchObject({ startedAt: firstRun.startedAt, batches: 1 });
-    expect(seen[between].firstPart).toEqual(stage.firstPart);
-    expect(stage.firstPart!.finishedAt).toBeLessThanOrEqual(stage.startedAt!);
-    expect(stage.startedAt).toBeGreaterThanOrEqual(installStarted);
-    expect(stage.finishedAt).toBeDefined();
-    // First the failing batch alone, then the other stages and the other batches.
-    expect(t.started).toEqual(["review", "install", "unit", "review", "e2e"]);
+    // The review runs once, in its group: its failing batch first, then at once its other batches, in the same stage run.
+    expect(t.started).toEqual(["install", "unit", "review", "e2e"]);
+    expect(review.calls).toHaveLength(1);
     expect([...review.calls[0].files!]).toEqual([pathHash("b.ts")]);
-    expect(review.calls[1].earlier!.map((r) => r.batch.index)).toEqual([2]);
-    // Half a review is never a success on GitHub.
+    const stage = run.stages.find((s) => s.id === "review")!;
+    expect(stage.firstPart).toBeUndefined();
+    expect(stage.state).toBe("success");
+    // A review is a success on GitHub only as a whole: never pending in between.
     const reviewStatuses = t.statuses.filter((s) => s.startsWith("reviewbot/review="));
-    const firstDone = reviewStatuses.findIndex((s) => s.includes("the other batches run next"));
-    expect(reviewStatuses[firstDone]).toMatch(/^reviewbot\/review=pending:/);
-    expect(reviewStatuses.slice(0, firstDone).some((s) => s.includes("=success"))).toBe(false);
+    expect(reviewStatuses.filter((s) => s.includes("=success"))).toEqual(["reviewbot/review=success:Approved"]);
     expect(t.last("review")).toBe("reviewbot/review=success:Approved");
     expect(run.stages.every((s) => s.state === "success")).toBe(true);
     expect(run.status).toBe("merged");
@@ -566,7 +677,7 @@ describe("incremental retries", () => {
     expect(parseMarker(t.reports[0].body)!.failed).toEqual([]);
   });
 
-  it("a batch that fails in the rest still fails the review, and is what the next run checks first", async () => {
+  it("a batch that fails after the retried ones still fails the review, and is what the next run checks first", async () => {
     const config = mixed();
     const marker = formatMarker({ workflow: workflowHash(config, settings()), failed: [{ stage: "review", batch: 2, files: [pathHash("b.ts")] }] });
     const t = setup({ install: pass, unit: pass, review: fakeReview(["c.ts"]).behavior, e2e: pass }, { lastReport: `### ReviewBot: x\n\n${marker}` });
@@ -576,8 +687,8 @@ describe("incremental retries", () => {
     expect(parseMarker(t.reports[0].body)!.failed).toEqual([{ stage: "review", batch: 3, files: [pathHash("c.ts")] }]);
   });
 
-  it("another workflow, retries turned off, no report, or a report that cannot be read: everything runs", async () => {
-    const failedBefore = (workflow: string) => `### ReviewBot: x\n\n${formatMarker({ workflow, failed: [{ stage: "e2e" }] })}`;
+  it("another workflow, retries turned off, no report, or a report that cannot be read: no batch goes first", async () => {
+    const failedBefore = (workflow: string) => `### ReviewBot: x\n\n${formatMarker({ workflow, failed: [{ stage: "e2e" }, { stage: "review", batch: 2, files: [pathHash("b.ts")] }] })}`;
     const off = mixed({ incrementalRetries: false });
     const noReport = mixed({ postReport: false });
     const cases: [RepoConfig, Parameters<typeof setup>[1]][] = [
@@ -614,24 +725,91 @@ describe("incremental retries", () => {
     expect(parseMarker(t.reports[0].body)!.failed).toEqual([{ stage: "unit" }, { stage: "review", batch: 2, files: [pathHash("b.ts")] }]);
   });
 
-  it("a retry of what failed lets all of it finish, so the next run knows which old failures are fixed", async () => {
+  it("a stage marked stopIfOthersFail stops when another fails, even in a full run and with onFailure: finish; the next run checks it again", async () => {
+    const config = repoSchema.parse({
+      repo: REPO,
+      stages: [
+        { id: "install", kind: "command", mode: "sync", steps: [{ name: "x", run: "true" }] },
+        { id: "unit", kind: "command", mode: "async", stopIfOthersFail: true, steps: [{ name: "x", run: "true" }] },
+        { id: "lint", kind: "command", mode: "async", steps: [{ name: "x", run: "true" }] },
+        { id: "review", kind: "ai-review", mode: "async" },
+        { id: "e2e", kind: "command", mode: "sync", steps: [{ name: "x", run: "true" }] },
+      ],
+    });
+    const t = setup({ install: pass, unit: slow(pass), lint: slow(pass), review: fakeReview(["b.ts"]).behavior, e2e: pass });
+    const run = await executeJob(t.deps, config, settings({ onFailure: "finish" }), t.job, new AbortController().signal);
+    // The marked stage stops, the unmarked one finishes, nothing new starts.
+    expect(run.stages.map((s) => s.state)).toEqual(["success", "cancelled", "success", "failure", "skipped"]);
+    expect(t.last("unit")).toBe("reviewbot/unit=failure:Cancelled: review failed");
+    expect(run.status).toBe("failed");
+    expect(t.merged).toEqual([]);
+    // A stopped stage is not a failure of its own: the next run checks it again, like every stage.
+    expect(parseMarker(t.reports[0].body)!.failed).toEqual([{ stage: "review", batch: 2, files: [pathHash("b.ts")] }]);
+  });
+
+  /** Groups: setup ∥ review → unit ∥ lint → e2e: the review beside the setup, which stops when another fails. */
+  const grouped = () =>
+    repoSchema.parse({
+      repo: REPO,
+      stages: [
+        { id: "setup", kind: "command", group: 1, stopIfOthersFail: true, steps: [{ name: "x", run: "true" }] },
+        { id: "review", kind: "ai-review", group: 1 },
+        { id: "unit", kind: "command", group: 2, steps: [{ name: "x", run: "true" }] },
+        { id: "lint", kind: "command", group: 2, steps: [{ name: "x", run: "true" }] },
+        { id: "e2e", kind: "command", group: 3, steps: [{ name: "x", run: "true" }] },
+      ],
+    });
+
+  it("groups: a review beside the setup stops it when it fails, and no later group starts", async () => {
+    const t = setup({ setup: slow(pass), review: fakeReview(["b.ts"]).behavior, unit: pass, lint: pass, e2e: pass });
+    const run = await executeJob(t.deps, grouped(), settings({ onFailure: "finish" }), t.job, new AbortController().signal);
+    expect(t.started).toEqual(["setup", "review"]);
+    expect(run.stages.map((s) => `${s.id}:${s.group}:${s.state}`)).toEqual(["setup:1:cancelled", "review:1:failure", "unit:2:skipped", "lint:2:skipped", "e2e:3:skipped"]);
+    expect(t.last("setup")).toBe("reviewbot/setup=failure:Cancelled: review failed");
+    expect(parseMarker(t.reports[0].body)!.failed).toEqual([{ stage: "review", batch: 2, files: [pathHash("b.ts")] }]);
+  });
+
+  it("groups: the next run reviews the failed batch first, beside the setup, then the groups follow as usual", async () => {
+    const config = grouped();
+    const marker = formatMarker({ workflow: workflowHash(config, settings()), failed: [{ stage: "review", batch: 2, files: [pathHash("b.ts")] }] });
+    const review = fakeReview([]);
+    const t = setup({ setup: slow(pass), review: review.behavior, unit: pass, lint: pass, e2e: pass }, { lastReport: `### ReviewBot: x
+
+${marker}` });
+    const run = await executeJob(t.deps, config, settings(), t.job, new AbortController().signal);
+    // The review beside the setup: its failing batch first and then, in the same stage run, its other
+    // batches, without waiting for the slow setup; then the second group, the third.
+    expect(t.started).toEqual(["setup", "review", "unit", "lint", "e2e"]);
+    expect(review.calls).toEqual([{ files: new Set([pathHash("b.ts")]) }]);
+    const at = (id: string) => run.stages.find((s) => s.id === id)!;
+    expect(at("review").finishedAt!).toBeLessThan(at("setup").finishedAt!);
+    expect(at("review").description).toBe("Approved");
+    expect(run.status).toBe("merged");
+  });
+
+  it("a stage marked stopIfOthersFail that fails itself is a failure as usual", async () => {
+    const config = mixed({ stages: mixed().stages.map((s) => (s.id === "unit" ? { ...s, stopIfOthersFail: true } : s)) });
+    const t = setup({ install: pass, unit: failWith("x failed (exit 1)"), review: slow(fakeReview([]).behavior), e2e: pass });
+    const run = await executeJob(t.deps, config, settings({ onFailure: "finish" }), t.job, new AbortController().signal);
+    expect(run.stages.map((s) => s.state)).toEqual(["success", "failure", "success", "skipped"]);
+    expect(parseMarker(t.reports[0].body)!.failed).toEqual([{ stage: "unit" }]);
+  });
+
+  it("marking a stage stopIfOthersFail does not change the workflow: the last report's marker still counts", () => {
+    const marked = mixed({ stages: mixed().stages.map((s) => ({ ...s, stopIfOthersFail: true })) });
+    expect(workflowHash(marked, settings())).toBe(workflowHash(mixed(), settings()));
+  });
+
+  it("with incremental retries a run lets the running stages finish after a failure, onFailure: cancel included", async () => {
     const config = mixed();
     const marker = formatMarker({ workflow: workflowHash(config, settings()), failed: [{ stage: "unit" }, { stage: "review", batch: 2, files: [pathHash("b.ts")] }] });
     const t = setup({ install: pass, unit: failWith("x failed (exit 1)"), review: slow(fakeReview([]).behavior), e2e: pass }, { lastReport: `### ReviewBot: x\n\n${marker}` });
     const run = await executeJob(t.deps, config, settings({ onFailure: "cancel" }), t.job, new AbortController().signal);
-    expect(run.stages.find((s) => s.id === "review")!.state).toBe("skipped");
-    expect(t.statuses).toContain("reviewbot/review=pending:Approved; the other batches run next");
+    // The review went on with its other batches at once and passed as a whole, beside the failing unit.
+    expect(run.stages.find((s) => s.id === "review")!.state).toBe("success");
+    expect(t.last("review")).toBe("reviewbot/review=success:Approved");
     // The review batch is fixed: only unit is left for the next run.
     expect(parseMarker(t.reports[0].body)!.failed).toEqual([{ stage: "unit" }]);
-  });
-
-  it("once what failed passes, onFailure: cancel stops the rest at its first failure as usual", async () => {
-    const config = mixed();
-    const marker = formatMarker({ workflow: workflowHash(config, settings()), failed: [{ stage: "install" }] });
-    const t = setup({ install: pass, unit: failWith("x failed (exit 1)"), review: slow(fakeReview([]).behavior), e2e: pass }, { lastReport: `### ReviewBot: x\n\n${marker}` });
-    const run = await executeJob(t.deps, config, settings({ onFailure: "cancel" }), t.job, new AbortController().signal);
-    expect(run.stages.map((s) => s.state)).toEqual(["success", "failure", "cancelled", "skipped"]);
-    expect(t.last("review")).toBe("reviewbot/review=failure:Cancelled: unit failed");
   });
 });
 
@@ -748,6 +926,66 @@ describe("databases", () => {
     expect(run.databases!.dropFinishedAt).toBeGreaterThanOrEqual(run.databases!.dropStartedAt!);
   });
 
+  it("stages that start together wait for the same making of the run's databases", async () => {
+    const t = setup({ a: pass, b: pass });
+    const r = withDatabases(t);
+    const run = await executeJob(t.deps, repo([{ id: "a", mode: "async" }, { id: "b", mode: "async" }], { databases: [MAIN] }), settings(), t.job, new AbortController().signal);
+    expect(run.status).toBe("merged");
+    expect(r.events.filter((e) => e.startsWith("create"))).toEqual(["create rb_acme_app_pr5_main"]);
+    expect(r.events.indexOf("create rb_acme_app_pr5_main")).toBeLessThan(Math.min(r.events.indexOf("stage a"), r.events.indexOf("stage b")));
+    expect(r.envs.a).toEqual(r.envs.b);
+    expect(r.envs.a).toEqual({ DATABASE_URL: url("rb_acme_app_pr5_main"), DIRECT_URL: url("rb_acme_app_pr5_main") });
+    expect(t.statuses).toContain("reviewbot/a=pending:Starting PostgreSQL");
+    expect(t.statuses).toContain("reviewbot/b=pending:Starting PostgreSQL");
+  });
+
+  describe("an AI review in a group before the stages that use the databases", () => {
+    /** review → install → e2e, where install and e2e use the run's database; the last run failed batch 2 of the review. */
+    const config = () =>
+      repoSchema.parse({
+        repo: REPO,
+        databases: [MAIN],
+        stages: [
+          { id: "review", kind: "ai-review", group: 1 },
+          { id: "install", kind: "command", group: 2, steps: [{ name: "x", run: "true" }] },
+          { id: "e2e", kind: "command", group: 3, steps: [{ name: "x", run: "true" }] },
+        ],
+      });
+    const approve = { verdict: "approve" as const, blockingIssues: 0, summary: "ok", comments: [] };
+    const blocking = { verdict: "request_changes" as const, blockingIssues: 1, summary: "a bug", comments: [{ path: "b.ts", line: 1, severity: "high" as const, body: "A bug" }] };
+    const batch = (index: number, file: string, ok: boolean) => ({ batch: { index, files: [file], estimatedLines: 10 }, review: ok ? approve : blocking, fullyRead: true });
+    // Batch 2 first; once it passes, the review goes on with batch 1 in the same stage run.
+    const review = (ok: boolean): Behavior => async () =>
+      ok
+        ? { state: "success", description: "Approved", review: approve, batches: [batch(1, "a.ts", true), batch(2, "b.ts", true)] }
+        : { state: "failure", description: "Changes requested · 1 finding", review: blocking, batches: [batch(2, "b.ts", false)] };
+    const lastReport = () => `### ReviewBot: x\n\n${formatMarker({ workflow: workflowHash(config(), settings()), failed: [{ stage: "review", batch: 2, files: [pathHash("b.ts")] }] })}`;
+
+    it("makes no database while only the review runs, and none at all when it fails", async () => {
+      const t = setup({ install: pass, review: review(false), e2e: pass }, { lastReport: lastReport() });
+      const r = withDatabases(t);
+      const run = await executeJob(t.deps, config(), settings(), t.job, new AbortController().signal);
+      expect(t.started).toEqual(["review"]);
+      expect(run.status).toBe("failed");
+      expect(r.events).toEqual(["stage review", "end review"]);
+      expect(run.databases).toBeUndefined();
+    });
+
+    it("makes them once the review passes and the stages that use them start, and drops them at the end", async () => {
+      // The review's failed batch goes first, as usual; the groups decide when the databases are made.
+      const t = setup({ install: pass, review: review(true), e2e: pass }, { lastReport: lastReport() });
+      const r = withDatabases(t);
+      const run = await executeJob(t.deps, config(), settings(), t.job, new AbortController().signal);
+      expect(run.status).toBe("merged");
+      const at = (e: string) => r.events.indexOf(e);
+      expect(at("create rb_acme_app_pr5_main")).toBeGreaterThan(at("end review"));
+      expect(at("create rb_acme_app_pr5_main")).toBeLessThan(at("stage install"));
+      expect(r.events.filter((e) => e.startsWith("create"))).toHaveLength(1);
+      expect(r.events.at(-1)).toBe("drop rb_acme_app_pr5_main");
+      expect(r.envs.e2e).toEqual(r.envs.install);
+    });
+  });
+
   it("drops them when a stage fails, and when the run is cancelled", async () => {
     const failed = setup({ checks: failWith("x failed (exit 1)"), e2e: pass });
     const r1 = withDatabases(failed);
@@ -825,7 +1063,30 @@ describe("databases", () => {
   });
 
   it("adding databases changed no existing workflow hash (no full run of every pull request after the update)", () => {
-    // Computed with the code before databases existed (a stage's empty `databases` is left out).
+    // Computed with the code on main before databases and before groups (commit 744f33d): a stage's
+    // empty `databases` is left out, and its group hashes as the mode it had (async beside others, sync alone).
+    const config = parseConfig({
+      repos: [
+        {
+          repo: "acme/app",
+          env: { DATABASE_URL: "postgresql://testdb/app_${REVIEWBOT_PR}", NODE_ENV: "test" },
+          stages: [
+            { id: "checks", kind: "command", mode: "async", steps: [{ name: "Install", run: "npm ci" }, { name: "Tests", run: "npm test" }] },
+            { id: "lint", kind: "command", mode: "async", steps: [{ name: "Lint", run: "npm run lint" }] },
+            { id: "e2e", kind: "command", mode: "sync", workspace: "own", steps: [{ name: "Playwright", run: "npx playwright test" }] },
+          ],
+        },
+      ],
+    });
+    expect(workflowHash(config.repos[0], config.settings)).toBe("850ccd23fc3b");
+    // Databases, or a stage with its own, are part of what the pipeline checks.
+    const withDb = { ...config.repos[0], databases: [MAIN] };
+    expect(workflowHash(withDb, config.settings)).not.toBe("850ccd23fc3b");
+    const own = { ...withDb, stages: withDb.stages.map((s) => (s.id === "e2e" ? { ...s, databases: { main: "own" as const } } : s)) };
+    expect(workflowHash(own, config.settings)).not.toBe(workflowHash(withDb, config.settings));
+  });
+
+  it("a lone async stage is the group of one it always ran as: its hash changes once, from the old code's 279bea9d0211", () => {
     const config = parseConfig({
       repos: [
         {
@@ -838,11 +1099,105 @@ describe("databases", () => {
         },
       ],
     });
-    expect(workflowHash(config.repos[0], config.settings)).toBe("279bea9d0211");
-    // Databases, or a stage with its own, are part of what the pipeline checks.
-    const withDb = { ...config.repos[0], databases: [MAIN] };
-    expect(workflowHash(withDb, config.settings)).not.toBe("279bea9d0211");
-    const own = { ...withDb, stages: withDb.stages.map((s) => (s.id === "e2e" ? { ...s, databases: { main: "own" as const } } : s)) };
-    expect(workflowHash(own, config.settings)).not.toBe(workflowHash(withDb, config.settings));
+    expect(config.repos[0].stages.map((s) => s.group)).toEqual([1, 2]);
+    expect(workflowHash(config.repos[0], config.settings)).not.toBe("279bea9d0211");
+  });
+});
+
+describe("room for command stages here", () => {
+  const PAIR = [{ id: "checks", mode: "async" as const }, { id: "review", mode: "async" as const }];
+  const description = (t: ReturnType<typeof setup>, run: string, id: string) => t.runs.get(run)?.stages.find((s) => s.id === id)?.description;
+
+  it("with one stage at a time, ready stages take turns, the longest by its usual time first; waiting is not counted as its time", async () => {
+    const checks = gate();
+    const review = gate();
+    const t = setup({ checks: checks.behavior, review: review.behavior });
+    t.deps.stageStats!.record(stageKey(REPO, "checks"), 1_000, null);
+    t.deps.stageStats!.record(stageKey(REPO, "review"), 9_000, null);
+    const done = executeJob(t.deps, repo(PAIR), settings({ maxParallelStages: 1 }), t.job, new AbortController().signal);
+    await tick();
+    expect(t.started).toEqual(["review"]);
+    const runId = t.runs.list({ repo: REPO })[0].id;
+    expect(description(t, runId, "checks")).toBe("Waiting for room here: 1 stage running");
+    await new Promise((r) => setTimeout(r, 30));
+    review.open();
+    await tick();
+    expect(t.started).toEqual(["review", "checks"]);
+    checks.open();
+    const run = await done;
+    expect(run.status).toBe("merged");
+    const record = run.stages.find((s) => s.id === "checks")!;
+    expect(record.slotAt! - record.startedAt!).toBeGreaterThanOrEqual(25);
+    // The second sample of checks is its own time, without the wait.
+    expect(t.deps.stageStats!.estimate(stageKey(REPO, "checks")).durationMs).toBeLessThan(1_000);
+    expect(t.runs.readLog(run.id, "checks", 64 * 1024).text).toMatch(/got room here after \d+ s/);
+  });
+
+  it("the memory budget: a stage waits while the planned memory would not fit; with nothing running even a larger one starts", async () => {
+    const checks = gate();
+    const t = setup({ checks: checks.behavior, review: pass });
+    for (let n = 0; n < 5; n++) {
+      t.deps.stageStats!.record(stageKey(REPO, "checks"), 2_000, 3_000);
+      t.deps.stageStats!.record(stageKey(REPO, "review"), 1_000, 5_000);
+    }
+    const done = executeJob(t.deps, repo(PAIR), settings({ stageMemoryBudgetMb: 4_000 }), t.job, new AbortController().signal);
+    await tick();
+    expect(t.started).toEqual(["checks"]);
+    const runId = t.runs.list({ repo: REPO })[0].id;
+    expect(description(t, runId, "review")).toBe("Waiting for room here: 1 stage running, needs ~5500 MB of 4000 MB (3300 MB planned)");
+    checks.open();
+    const run = await done;
+    expect(t.started).toEqual(["checks", "review"]);
+    expect(run.status).toBe("merged");
+    expect(t.deps.stageSlots!.usage()).toEqual({ batches: 0, usedMb: 0, runs: 0, waiting: 0 });
+  });
+
+  it("no limits set and nothing measured: every ready stage starts at once, as before", async () => {
+    const checks = gate();
+    const review = gate();
+    const t = setup({ checks: checks.behavior, review: review.behavior });
+    const done = executeJob(t.deps, repo(PAIR), settings(), t.job, new AbortController().signal);
+    await tick();
+    expect(t.started).toEqual(["checks", "review"]);
+    checks.open();
+    review.open();
+    expect((await done).status).toBe("merged");
+  });
+
+  it("a stage cancelled while it waits for room ends cancelled and holds no room", async () => {
+    const checks = gate();
+    const t = setup({ checks: checks.behavior, review: pass });
+    const abort = new AbortController();
+    const done = executeJob(t.deps, repo(PAIR), settings({ maxParallelStages: 1 }), t.job, abort.signal);
+    await tick();
+    expect(t.started).toEqual(["checks"]);
+    abort.abort("cancelled");
+    const run = await done;
+    expect(run.status).toBe("cancelled");
+    expect(t.started).toEqual(["checks"]);
+    expect(run.stages.map((s) => s.state)).toEqual(["cancelled", "cancelled"]);
+    expect(t.deps.stageSlots!.usage()).toEqual({ batches: 0, usedMb: 0, runs: 0, waiting: 0 });
+  });
+
+  it("measures each command stage's peak memory by its process tag and learns it from successful stages only", async () => {
+    const checks = gate();
+    const t = setup({ checks: checks.behavior, review: failWith("Lint failed") });
+    let mb = 400;
+    t.deps.memorySampleMs = 5;
+    t.deps.processes = {
+      stopTagged: async () => [],
+      stopAll: async () => [],
+      freePorts: async () => [],
+      busyPorts: async () => [],
+      memoryByTag: (prefix) => new Map([[`${prefix}checks`, (mb += 100)], [`${prefix}review`, 50]]),
+    };
+    const done = executeJob(t.deps, repo(PAIR), settings(), t.job, new AbortController().signal);
+    await new Promise((r) => setTimeout(r, 40));
+    checks.open();
+    const run = await done;
+    const checksPeak = run.stages.find((s) => s.id === "checks")!.peakMemoryMb!;
+    expect(checksPeak).toBeGreaterThan(400);
+    expect(t.deps.stageStats!.estimate(stageKey(REPO, "checks")).measured).toBe(1);
+    expect(t.deps.stageStats!.estimate(stageKey(REPO, "review")).measured).toBe(0);
   });
 });

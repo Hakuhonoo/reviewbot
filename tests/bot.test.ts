@@ -39,6 +39,8 @@ function setup(maxParallelRuns: number) {
   const slots = new Map<string, number>();
   const ended: string[] = [];
   const forwarders: ChildProcess[] = [];
+  const prunes: { repo: string; maxMb: number; idle: boolean }[] = [];
+  const idles: (() => boolean)[] = [];
   const env = { ...loadEnv({}), dataDir: dir, workDir: dir, dropPrivileges: false };
   const bot = new Bot(env, config, new RunStore(path.join(dir, "runs"), path.join(dir, "logs")), (t) => t, {
     stageRunner: (ctx: StageContext) =>
@@ -51,6 +53,11 @@ function setup(maxParallelRuns: number) {
         ended.push(`${ctx.job.number}@${ctx.job.sha}:${ctx.signal.aborted ? String(ctx.signal.reason) : o.state}`);
         return o;
       }),
+    pruneCache: async (_env, repo, maxMb, idle) => {
+      prunes.push({ repo, maxMb, idle: idle() });
+      idles.push(idle);
+      return { sizeMb: 1, removed: false };
+    },
     github: {
       setStatus: async () => undefined,
       testMerge: async () => ({ kind: "merge", mergeSha: "m", baseSha: "b" }),
@@ -66,7 +73,7 @@ function setup(maxParallelRuns: number) {
     return child;
   });
   const open = (key: string) => gates.get(key)?.({ state: "success", description: "ok" });
-  return { bot, config, open, ended, slots, forwarders };
+  return { bot, config, open, ended, slots, forwarders, prunes, idles };
 }
 
 describe("bot with parallel runs", () => {
@@ -90,6 +97,35 @@ describe("bot with parallel runs", () => {
     open("3@s3");
     await bot.queue.idle();
     expect(bot.status().running).toEqual([]);
+  });
+
+  it("after a run, checks the repository's cache folder against repoCacheMaxMb only while no other run of it is active", async () => {
+    const { bot, open, prunes } = setup(2);
+    for (const n of [1, 2]) bot.offer(pr(n, `s${n}`), "test");
+    await tick();
+    open("1@s1");
+    await tick();
+    open("2@s2");
+    await bot.queue.idle();
+    // #1 ended while #2 still ran: the folder may be in use. #2 ended last: nothing else ran.
+    expect(prunes).toEqual([
+      { repo: REPO, maxMb: 10_240, idle: false },
+      { repo: REPO, maxMb: 10_240, idle: true },
+    ]);
+  });
+
+  it("a newer commit of the same pull request that starts while the cache is measured keeps the cache", async () => {
+    const { bot, open, idles } = setup(1);
+    bot.offer(pr(1, "s1"), "test");
+    await tick();
+    bot.offer(pr(1, "s2"), "push");
+    await tick();
+    // s1 was superseded and ended; s2 of the same pull request runs now.
+    expect(bot.status().running.map((j) => j.sha)).toEqual(["s2"]);
+    expect(idles[0]()).toBe(false);
+    open("1@s2");
+    await bot.queue.idle();
+    expect(idles[0]()).toBe(true);
   });
 
   it("cancel and a newer commit stop only their own pull request's run", async () => {

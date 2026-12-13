@@ -18,7 +18,8 @@ export const slotTagPrefix = (slot: number) => `${slot}:`;
 /** A prefix (ending with `:`) matches the tags that start with it; a stage's tag only itself (`e2e-1` is not `e2e-10`). */
 export const matchesTag = (tag: string, tagOrPrefix: string) => (tagOrPrefix.endsWith(":") ? tag.startsWith(tagOrPrefix) : tag === tagOrPrefix);
 
-export type Proc = { pid: number; uid: number; starttime: string; command: string; tag?: string };
+/** `cpuMs`: the processor time it used so far (user + system), when it could be read. */
+export type Proc = { pid: number; uid: number; starttime: string; command: string; tag?: string; rssKb?: number; cpuMs?: number };
 export type PortUse = { port: number; pid?: number; command?: string };
 
 /** What the reaper reads: /proc on Linux, a fake in the tests. */
@@ -38,8 +39,29 @@ export type ProcessReaper = {
   stopTagged(tagOrPrefix: string): Promise<Proc[]>;
   /** Stops every process of the unprivileged users (at startup, when no run is active). */
   stopAll(): Promise<Proc[]>;
+  /**
+   * Stops the processes of the unprivileged users that listen on one of `ports`, tagged or not;
+   * returns what it stopped. A slot's ports belong to the run in that slot alone, so whatever of
+   * runner or reviewer still listens on them between two runs is a leftover (a server that lost
+   * its tag, or one an older version could not read the tag of).
+   */
+  freePorts(ports: readonly number[]): Promise<Proc[]>;
   /** The ports of `ports` that something listens on, with the process when it is known. */
   busyPorts(ports: readonly number[]): Promise<PortUse[]>;
+  /**
+   * The memory (resident) of the unprivileged users' processes whose tag starts with `prefix`, in
+   * MB per tag; empty where processes cannot be read. Tagged, so a server in a session of its own
+   * counts for its stage too.
+   */
+  memoryByTag(prefix: string): Map<string, number>;
+  /**
+   * The processor time used so far by each of those processes (user + system), per tag and process
+   * (`<pid>@<start time>`, so a reused pid is another process). The caller adds up what grew between
+   * two readings; a process that ends between them loses its last part.
+   */
+  cpuByTag?(prefix: string): Map<string, Map<string, number>>;
+  /** Both of the above from one reading of the processes, for the sampler that wants both. */
+  sampleByTag?(prefix: string): { memory: Map<string, number>; cpu: Map<string, Map<string, number>> };
 };
 
 export type ReaperOptions = {
@@ -83,9 +105,38 @@ export function createReaper(options: ReaperOptions): ProcessReaper {
     return procs;
   };
 
+  /** The memory (MB) and the processor time (per process) of the tagged processes, from one reading. */
+  const sampleByTag = (prefix: string) => {
+    const memory = new Map<string, number>();
+    const cpu = new Map<string, Map<string, number>>();
+    for (const p of options.source.list()) {
+      if (!ours(p) || p.tag === undefined || !p.tag.startsWith(prefix)) continue;
+      if (p.rssKb) memory.set(p.tag, (memory.get(p.tag) ?? 0) + p.rssKb / 1024);
+      if (p.cpuMs !== undefined) {
+        const procs = cpu.get(p.tag) ?? new Map<string, number>();
+        procs.set(`${p.pid}@${p.starttime}`, p.cpuMs);
+        cpu.set(p.tag, procs);
+      }
+    }
+    return { memory, cpu };
+  };
   return {
     stopTagged: (tagOrPrefix) => stop(options.source.list().filter((p) => ours(p) && p.tag !== undefined && matchesTag(p.tag, tagOrPrefix))),
     stopAll: () => stop(options.source.list().filter(ours)),
+    async freePorts(ports) {
+      const busy: number[] = [];
+      for (const port of ports) if (!(await portFree(port))) busy.push(port);
+      if (!busy.length) return [];
+      const procs = options.source.list();
+      const holders = new Map<number, Proc>();
+      for (const port of busy) {
+        for (const pid of options.source.listeners(port)) {
+          const proc = procs.find((p) => p.pid === pid);
+          if (proc && ours(proc)) holders.set(pid, proc);
+        }
+      }
+      return stop([...holders.values()]);
+    },
     async busyPorts(ports) {
       const busy: PortUse[] = [];
       for (const port of ports) {
@@ -96,11 +147,18 @@ export function createReaper(options: ReaperOptions): ProcessReaper {
       }
       return busy;
     },
+    memoryByTag(prefix) {
+      return sampleByTag(prefix).memory;
+    },
+    cpuByTag(prefix) {
+      return sampleByTag(prefix).cpu;
+    },
+    sampleByTag,
   };
 }
 
 /** A reaper that does nothing: no /proc (Windows, macOS) or a test that does not care. */
-export const noReaper: ProcessReaper = { stopTagged: async () => [], stopAll: async () => [], busyPorts: async () => [] };
+export const noReaper: ProcessReaper = { stopTagged: async () => [], stopAll: async () => [], freePorts: async () => [], busyPorts: async () => [], memoryByTag: () => new Map() };
 
 /** The reaper for this machine: /proc on Linux, nothing elsewhere. */
 export function systemReaper(uids: readonly number[], procRoot = "/proc", readAs?: ReadAs): ProcessReaper {
@@ -161,6 +219,17 @@ export function parseRead(text: string, paths: readonly string[]): Map<string, s
   return result;
 }
 
+let ticksPerSecond: number | null = null;
+/** The clock ticks per second of /proc/<pid>/stat (`getconf CLK_TCK`, 100 on every common Linux). */
+function clockTicks(): number {
+  if (ticksPerSecond === null) {
+    const out = spawnSync("getconf", ["CLK_TCK"], { encoding: "utf8", timeout: 5_000 });
+    const n = Number(out.stdout?.trim());
+    ticksPerSecond = Number.isInteger(n) && n > 0 ? n : 100;
+  }
+  return ticksPerSecond;
+}
+
 /** Tries to listen on the port on every address, as a server would. */
 export function canBind(port: number): Promise<boolean> {
   const attempt = (host: string) =>
@@ -197,16 +266,22 @@ export function procSource(root = "/proc", readAs?: ReadAs): ProcSource {
     const text = read(`${root}/${pid}/stat`)?.toString("utf8");
     if (!text) return null;
     const rest = text.slice(text.lastIndexOf(")") + 2).split(" ");
-    return { state: rest[0], starttime: rest[19] };
+    // utime and stime (fields 14 and 15), in clock ticks.
+    const ticks = Number(rest[11]) + Number(rest[12]);
+    return { state: rest[0], starttime: rest[19], cpuMs: Number.isFinite(ticks) ? (ticks * 1000) / clockTicks() : undefined };
   };
   const alive = (pid: number) => {
     const s = stat(pid);
     return s && s.state !== "Z" && s.state !== "X" ? s.starttime : null;
   };
-  const uidOf = (pid: number) => {
-    const line = read(`${root}/${pid}/status`)?.toString("utf8").match(/^Uid:\s+(\d+)/m);
-    return line ? Number(line[1]) : null;
+  /** The owner and resident memory of a process, from its status (readable by anyone). */
+  const statusOf = (pid: number) => {
+    const text = read(`${root}/${pid}/status`)?.toString("utf8");
+    const uid = text?.match(/^Uid:\s+(\d+)/m);
+    const rss = text?.match(/^VmRSS:\s+(\d+) kB/m);
+    return { uid: uid ? Number(uid[1]) : null, rssKb: rss ? Number(rss[1]) : undefined };
   };
+  const uidOf = (pid: number) => statusOf(pid).uid;
   const tagIn = (environ: string) =>
     environ
       .split("\0")
@@ -225,14 +300,15 @@ export function procSource(root = "/proc", readAs?: ReadAs): ProcSource {
       const procs: Proc[] = [];
       const unread = new Map<number, string[]>();
       for (const pid of pids()) {
-        const starttime = alive(pid);
-        const uid = uidOf(pid);
+        const s = stat(pid);
+        const starttime = s && s.state !== "Z" && s.state !== "X" ? s.starttime : null;
+        const { uid, rssKb } = statusOf(pid);
         if (!starttime || uid === null) continue;
         const environ = read(`${root}/${pid}/environ`);
         if (environ === null) add(unread, uid, `${root}/${pid}/environ`);
         const tag = environ === null ? undefined : tagIn(environ.toString("utf8"));
         const command = (read(`${root}/${pid}/cmdline`)?.toString("utf8") ?? "").split("\0").filter(Boolean).join(" ");
-        procs.push({ pid, uid, starttime, command, ...(tag !== undefined ? { tag } : {}) });
+        procs.push({ pid, uid, starttime, command, ...(tag !== undefined ? { tag } : {}), ...(rssKb !== undefined ? { rssKb } : {}), ...(s?.cpuMs !== undefined ? { cpuMs: s.cpuMs } : {}) });
       }
       // Another user's environ, read as that user.
       const late = readBatched(unread);
@@ -289,3 +365,58 @@ export function procSource(root = "/proc", readAs?: ReadAs): ProcSource {
     },
   };
 }
+
+/**
+ * Adds up the processor time of tagged processes from repeated readings (`cpuByTag`): what each
+ * process used since it was last seen (all of it the first time: it started after the last reading).
+ */
+export class CpuMeter {
+  private readonly seen = new Map<string, number>();
+  private readonly totals = new Map<string, number>();
+
+  add(reading: ReadonlyMap<string, ReadonlyMap<string, number>>): void {
+    for (const [tag, procs] of reading)
+      for (const [proc, ms] of procs) {
+        const before = this.seen.get(proc) ?? 0;
+        if (ms > before) this.totals.set(tag, (this.totals.get(tag) ?? 0) + ms - before);
+        this.seen.set(proc, Math.max(ms, before));
+      }
+  }
+
+  /** The processor time of a tag so far, ms. */
+  total(tag: string): number {
+    return Math.round(this.totals.get(tag) ?? 0);
+  }
+}
+
+/**
+ * Adds each step's processor time (`cpuMs`) as it ends: `read` takes a reading of the stage's tag
+ * now and returns its processor time so far, and is called when a step starts and when it ends.
+ * Returns the steps with `cpuMs` on the ones that ended.
+ */
+export function stepCpu(read: () => number): <S extends { startedAt?: number; finishedAt?: number; cpuMs?: number }>(steps: S[]) => S[] {
+  // A reading that failed (null) leaves the step without a time: never the whole total as its own.
+  const starts = new Map<number, number | null>();
+  const used = new Map<number, number | null>();
+  return (steps) =>
+    steps.map((step, i) => {
+      if (step.startedAt !== undefined && !starts.has(i)) starts.set(i, safe(read));
+      if (step.finishedAt !== undefined && starts.has(i) && !used.has(i)) {
+        const start = starts.get(i)!;
+        const end = safe(read);
+        used.set(i, start === null || end === null ? null : Math.max(0, end - start));
+      }
+      const ms = used.get(i);
+      return ms !== undefined && ms !== null ? { ...step, cpuMs: Math.round(ms) } : step;
+    });
+}
+
+const safe = (read: () => number): number | null => {
+  try {
+    const n = read();
+    return Number.isFinite(n) ? n : null;
+  } catch {
+    // A measurement only: /proc could not be read this time.
+    return null;
+  }
+};

@@ -5,6 +5,7 @@ import { PasswordStore } from "./web/auth.js";
 import { TokenStore } from "./web/tokens.js";
 import { runUpdater } from "./updater/daemon.js";
 import { saveLogin } from "./updater/registry.js";
+import { runHelper } from "./helpers/agent.js";
 
 /**
  * reviewbot serve            start the bot (the container's command)
@@ -13,6 +14,7 @@ import { saveLogin } from "./updater/registry.js";
  * reviewbot create-token <name>  creates an MCP token and prints it once
  * reviewbot list-tokens / revoke-token <id>
  * reviewbot updater          the self-updater (the updater container's command)
+ * reviewbot helper           a helper without the admin UI (compose files of earlier versions; now any ReviewBot can be a helper: Settings → Work as a helper)
  * reviewbot registry-login <registry> <user>  stores the updater's registry login; reads the token from stdin
  * reviewbot version
  */
@@ -49,6 +51,9 @@ async function main(argv: string[]) {
     case "updater":
       await runUpdater();
       return;
+    case "helper":
+      await runHelper(process.env, env);
+      return;
     case "registry-login": {
       const [registry = "", user = ""] = argv.slice(1);
       const chunks: Buffer[] = [];
@@ -61,7 +66,7 @@ async function main(argv: string[]) {
       console.log(env.version);
       return;
     default:
-      console.error(`Unknown command ${command}. Commands: serve, reset-password, set-password, create-token, list-tokens, revoke-token, updater, registry-login, version`);
+      console.error(`Unknown command ${command}. Commands: serve, reset-password, set-password, create-token, list-tokens, revoke-token, updater, helper, registry-login, version`);
       process.exit(2);
   }
 }

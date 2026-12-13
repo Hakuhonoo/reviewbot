@@ -72,14 +72,14 @@ describe("a configured provider whose folder was removed", () => {
   const gone = { id: "old", name: "Old provider", kind: "removed-kind", model: "m" };
 
   it("still loads, so ReviewBot starts", () => {
-    const config = parseConfig({ settings: { aiProviders: [gone], defaultAiProvider: "old" } });
+    const config = parseConfig({ settings: { aiProviders: [gone], aiProviderOrder: ["old"] } });
     expect(config.settings.aiProviders[0].kind).toBe("removed-kind");
   });
 
   it("cannot be added again, or given to another provider; the list says it is not installed", () => {
     const dir = tmp();
     const config = new ConfigStore(path.join(dir, "config.json"));
-    config.replace({ settings: { aiProviders: [gone, { id: "api", name: "API", kind: "test-api", model: "m" }], defaultAiProvider: "api" } });
+    config.replace({ settings: { aiProviders: [gone, { id: "api", name: "API", kind: "test-api", model: "m" }], aiProviderOrder: ["api"] } });
     const admin = new Admin(config, {} as Bot, new RunStore(path.join(dir, "runs"), path.join(dir, "logs")), new KeyStore(path.join(dir, "keys.json")), new Updater(path.join(dir, "u"), config));
     expect(admin.listAiProviders().providers.find((p) => p.id === "old")?.installed).toBe(false);
     expect(admin.listAiProviders().kinds.map((k) => k.kind)).toContain("test-api");
@@ -94,10 +94,10 @@ describe("a configured provider whose folder was removed", () => {
     const dir = tmp();
     const ctx = {
       env: { ...loadEnv({}), dataDir: dir, workDir: dir, dropPrivileges: false },
-      settings: settingsSchema.parse({ aiProviders: [gone], defaultAiProvider: "old" }),
+      settings: settingsSchema.parse({ aiProviders: [gone], aiProviderOrder: ["old"] }),
       aiKey: () => undefined,
     } as unknown as StageContext;
-    const outcome = await runReviewStage(ctx, { id: "review", kind: "ai-review", mode: "async", enabled: true, provider: "", model: "", instructions: "", batchLines: 1500, skip: [], lockfileCheck: false, timeoutMinutes: 1 });
+    const outcome = await runReviewStage(ctx, { id: "review", kind: "ai-review", group: 1, enabled: true, provider: "", model: "", instructions: "", batchLines: 1500, skip: [], lockfileCheck: false, timeoutMinutes: 1 });
     expect(outcome).toMatchObject({ state: "error" });
     expect(outcome.description).toMatch(/"removed-kind", which is not installed/);
   });

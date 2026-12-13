@@ -5,10 +5,10 @@ import type { BatchResult } from "./review/plan.js";
 import type { ReviewVerdict } from "./review/verdict.js";
 
 /**
- * An AI review stage run in two parts (incremental retries, src/core/retry.ts): first only the
- * batches with one of `files` (hashes of paths), then the rest, reusing the `earlier` results.
+ * An AI review stage in an incremental retry (src/core/retry.ts): it reviews the batches with one of
+ * `files` (hashes of paths) first, and the others only once those pass.
  */
-export type ReviewFocus = { files?: ReadonlySet<string>; earlier?: readonly BatchResult[] };
+export type ReviewFocus = { files?: ReadonlySet<string> };
 
 /** What a stage runner gets: the job, its workspace and ways to report. */
 export type StageContext = {

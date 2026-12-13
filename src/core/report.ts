@@ -5,8 +5,10 @@ import type { RunRecord, StageRun } from "./runs.js";
 /**
  * The one report ReviewBot posts on a pull request after a run. It names only what failed, with just
  * enough to fix it: the failing step and the error lines of its log, and an AI review's findings as
- * one list (place, severity, what is wrong), the most serious first. How the review was split into
- * batches is not the reader's business and is not mentioned; neither is what passed. The report
+ * one list (place, severity, what is wrong), the most serious first. Every finding is listed, also
+ * the ones below the minimum severity and those of a review that passed: the minimum severity
+ * decides only what blocks the merge. How the review was split into batches is not the reader's
+ * business and is not mentioned; neither is what passed without findings. The report
  * ends with the incremental-retry marker (src/core/retry.ts). Pure, so it is unit-tested; the
  * executor posts it.
  */
@@ -123,10 +125,17 @@ export function buildReport(run: RunRecord, details: Record<string, StageReportI
   const head: string[] = [`### ReviewBot: ${HEADLINE[run.status] ?? run.status}`];
   const commit = `Commit \`${shortSha(run.sha)}\`${run.baseSha ? ` on \`${links.baseBranch}\` \`${shortSha(run.baseSha)}\`` : ""}`;
   const sections: string[] = [];
-  // Only the findings at or above the minimum severity reach a review (see gradeVerdict).
-  for (const s of run.stages.filter(failed)) {
+  // Every finding of a review is listed with its severity; only the ones at or above the minimum
+  // severity block (see gradeVerdict). A review that passed lists the findings it still made.
+  const reviewed = (s: StageRun) => s.state === "success" && !!details[s.id]?.review?.comments.length && details[s.id]?.review?.verdict === "approve";
+  for (const s of run.stages.filter((s) => failed(s) || reviewed(s))) {
     const d = details[s.id] ?? {};
     const icon = ICON[s.state];
+    if (s.state === "success" && d.review) {
+      const n = d.review.comments.length;
+      sections.push(`#### ✅ ${line(s.name)}: approved · ${n} non-blocking finding${n === 1 ? "" : "s"}\n\n${findingsList(d.review.comments)}`);
+      continue;
+    }
     if (d.review) {
       const r = d.review;
       // Findings of a review that did not read every line are not findings: they are not posted.
@@ -134,7 +143,8 @@ export function buildReport(run: RunRecord, details: Record<string, StageReportI
         sections.push(`#### ${icon} ${line(s.name)}: not fully reviewed\n\nNot every changed line was read, so no findings are listed: a person decides, or the next run reviews it again.`);
         continue;
       }
-      const what = `changes requested · ${r.blockingIssues} finding${r.blockingIssues === 1 ? "" : "s"}`;
+      const more = r.comments.length - r.blockingIssues;
+      const what = `changes requested · ${r.blockingIssues} finding${r.blockingIssues === 1 ? "" : "s"}${more > 0 ? ` (+${more} non-blocking)` : ""}`;
       const list = r.comments.length ? findingsList(r.comments) : "The review asked for changes without naming a line: see the run details.";
       sections.push(`#### ${icon} ${line(s.name)}: ${what}\n\n${list}`);
     } else {

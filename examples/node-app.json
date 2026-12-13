@@ -31,7 +31,7 @@
         {
           "id": "checks",
           "name": "Checks",
-          "mode": "async",
+          "group": 1,
           "enabled": true,
           "kind": "command",
           "workspace": "shared",
@@ -49,7 +49,7 @@
         {
           "id": "review",
           "name": "AI review",
-          "mode": "async",
+          "group": 1,
           "enabled": true,
           "kind": "ai-review",
           "provider": "",
@@ -63,7 +63,7 @@
         {
           "id": "e2e",
           "name": "End-to-end",
-          "mode": "sync",
+          "group": 2,
           "enabled": true,
           "kind": "command",
           "workspace": "shared",

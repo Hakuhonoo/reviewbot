@@ -13,7 +13,7 @@ import { Updater } from "../src/updater/channel.js";
 import { DEFAULT_AI_PROVIDERS } from "../src/config/schema.js";
 import { ConfigStore } from "../src/config/store.js";
 import type { Bot } from "../src/core/bot.js";
-import { RunStore } from "../src/core/runs.js";
+import { RunStore, type RunRecord } from "../src/core/runs.js";
 import { loadEnv } from "../src/env.js";
 import { LoginLimiter, PasswordStore, Sessions } from "../src/web/auth.js";
 import { startWebServer } from "../src/web/server.js";
@@ -178,6 +178,7 @@ describe("HTTP server", () => {
       status: () => ({ version: "test", paused: false, maxParallelRuns: 5, running: [], waiting: [], forwarders: [] }),
       rerun: async (repo: string, n: number) => `queued ${repo}#${n}`,
       cancel: (repo: string, n: number) => `cancelled ${repo}#${n}`,
+      move: (repo: string, n: number, position: number) => `moved ${repo}#${n} to ${position}`,
       offer: () => false,
     }) as unknown as Bot;
     mkdirSync(path.join(dir, "updater"));
@@ -199,6 +200,24 @@ describe("HTTP server", () => {
     expect(await (await fetch(`${base}/healthz`)).json()).toMatchObject({ ok: true, busy: false });
     expect((await fetch(`${base}/api/status`)).status).toBe(401);
     expect((await fetch(`${base}/`)).headers.get("content-security-policy")).toContain("default-src 'self'");
+  });
+
+  it("lists a pull request's numbered checks without their stages, oldest first", async () => {
+    const run = (id: string, number: number, attempt: number | undefined, status: RunRecord["status"]) =>
+      runs.save({ id, repo: "acme/app", number, sha: `${id}sha`, reason: "webhook", queuedAt: 1, startedAt: attempt ?? 0, status, outcome: "", stages: [{ id: "unit", name: "Unit", kind: "command", mode: "sync", state: "failure", description: "x" }], attempt });
+    run("att-2", 40, 2, "merged");
+    run("att-1", 40, 1, "failed");
+    run("att-stale", 40, undefined, "stale");
+    run("att-other", 41, 1, "failed");
+    const session = (await post("/api/login", { password: "admin" })).headers.get("set-cookie")!.split(";")[0];
+    const res = await fetch(`${base}/api/attempts?repo=ACME/app&number=40`, { headers: { cookie: session } });
+    expect(await res.json()).toEqual({
+      attempts: [
+        { id: "att-1", attempt: 1, sha: "att-1sha", status: "failed", startedAt: 1 },
+        { id: "att-2", attempt: 2, sha: "att-2sha", status: "merged", startedAt: 2 },
+      ],
+    });
+    expect((await fetch(`${base}/api/attempts?repo=acme/app`, { headers: { cookie: session } })).status).toBe(400);
   });
 
   it("logs in with the default password and sets a strict HttpOnly cookie (Secure on localhost)", async () => {
@@ -291,7 +310,7 @@ describe("HTTP server", () => {
     const client = new Client({ name: "test", version: "1" });
     await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
     const tools = (await client.listTools()).tools.map((t) => t.name);
-    expect(tools).toEqual(expect.arrayContaining(["get_status", "list_runs", "get_run", "get_run_log", "rerun_pr", "cancel_pr", "list_repos", "add_repo", "list_stages", "get_stage", "upsert_stage", "replace_stages", "get_settings", "update_settings", "get_updater", "updater_action"]));
+    expect(tools).toEqual(expect.arrayContaining(["get_status", "list_runs", "get_run", "get_run_log", "rerun_pr", "move_queued_pr", "cancel_pr", "list_repos", "add_repo", "list_stages", "get_stage", "upsert_stage", "replace_stages", "get_settings", "update_settings", "get_updater", "updater_action"]));
     const upsert = await client.callTool({ name: "upsert_stage", arguments: { repo: "acme/app", stage: { id: "unit", kind: "command", mode: "async", steps: [{ name: "Test", run: "npm test" }] } } });
     expect(upsert.isError).toBeFalsy();
     const stages = await client.callTool({ name: "list_stages", arguments: { repo: "acme/app" } });
@@ -305,6 +324,11 @@ describe("HTTP server", () => {
     expect(listed.map((k) => k.kind)).toEqual(expect.arrayContaining(["test-api", "test-local"]));
     const rerun = await client.callTool({ name: "rerun_pr", arguments: { repo: "acme/app", number: 4 } });
     expect(JSON.stringify(rerun.content)).toContain("queued acme/app#4");
+    const moved = await client.callTool({ name: "move_queued_pr", arguments: { repo: "acme/app", number: 4, position: 1 } });
+    expect(JSON.stringify(moved.content)).toContain("moved acme/app#4 to 1");
+    // Positions start at 1: 0 is refused before it reaches the queue.
+    const zero = await client.callTool({ name: "move_queued_pr", arguments: { repo: "acme/app", number: 4, position: 0 } });
+    expect(zero.isError).toBe(true);
     await client.close();
   });
 

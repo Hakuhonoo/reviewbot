@@ -16,9 +16,19 @@ services:
     stop_grace_period: 30s
     env_file:
       - ./reviewbot.env
+    environment:
+      # Helpers run this same image, at this ReviewBot's version.
+      REVIEWBOT_IMAGE: ${REVIEWBOT_IMAGE:-ghcr.io/hakuhonoo/reviewbot:latest}
+      # The port the helper port is published on (below): the Add helper dialog fills it in.
+      REVIEWBOT_HELPER_PUBLIC_PORT: ${REVIEWBOT_HELPER_HOST_PORT:-8481}
     ports:
       # Admin UI and MCP endpoint, on this machine only.
       - "127.0.0.1:${REVIEWBOT_HOST_PORT:-8480}:8080"
+      # The helper port (TLS, only the helper API on it: pairing with one-time codes, then each helper's
+      # token; README, "Helpers"). On this machine only until helpers are let in: on Windows
+      # deploy\let-helpers-connect.ps1 sets REVIEWBOT_HELPER_BIND=0.0.0.0 in a .env next to this file
+      # and allows the port in the firewall; elsewhere set that line and mind the host's firewall.
+      - "${REVIEWBOT_HELPER_BIND:-127.0.0.1}:${REVIEWBOT_HELPER_HOST_PORT:-8481}:8081"
     volumes:
       - reviewbot-data:/data
       - reviewbot-work:/work

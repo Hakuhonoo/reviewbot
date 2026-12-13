@@ -7,7 +7,7 @@ import type { RunRecord } from "../src/core/runs.js";
 const repo = (stages: unknown[], patch = {}) => repoSchema.parse({ repo: "acme/app", stages, ...patch });
 const command = (id: string, run = "true") => ({ id, kind: "command", steps: [{ name: "x", run }] });
 const review = (id: string, patch = {}) => ({ id, kind: "ai-review", provider: "gpt", ...patch });
-const settings = settingsSchema.parse({ aiProviders: [{ id: "gpt", name: "GPT", kind: "test-api", model: "m1" }], defaultAiProvider: "gpt" });
+const settings = settingsSchema.parse({ aiProviders: [{ id: "gpt", name: "GPT", kind: "test-api", model: "m1" }], aiProviderOrder: ["gpt"] });
 
 describe("the incremental-retry marker", () => {
   it("is JSON: the workflow hash and the stages and review batches (with their file hashes) that failed", () => {
@@ -130,18 +130,28 @@ describe("what a run checks first", () => {
     expect(planFocus(stages, marker([{ stage: "gone" }]), wf)).toBeNull();
   });
 
-  it("a failed command stage with the command stages before it, which may prepare what it needs", () => {
-    const focus = planFocus(stages, marker([{ stage: "unit" }]), wf)!;
-    expect([...focus.stages]).toEqual(["unit", "install", "lint"]);
-    expect(focus.files.size).toBe(0);
+  it("no command stage goes first: the stages run in their groups as in a full run", () => {
+    expect(planFocus(stages, marker([{ stage: "unit" }]), wf)).toBeNull();
+    expect(planFocus(stages, marker([{ stage: "unit" }, { stage: "e2e" }, { stage: "lint" }]), wf)).toBeNull();
   });
 
-  it("only the failed batches of a review stage, by their files; the whole stage when no batch is named", () => {
-    const focus = planFocus(stages, marker([{ stage: "review", batch: 2, files: ["aaaaaaaa"] }, { stage: "review", batch: 5, files: ["bbbbbbbb"] }]), wf)!;
-    expect([...focus.stages]).toEqual(["review"]);
+  it("the failed batches of a review stage first, by their files; nothing first when no batch of it is named", () => {
+    const focus = planFocus(stages, marker([{ stage: "unit" }, { stage: "review", batch: 2, files: ["aaaaaaaa"] }, { stage: "review", batch: 5, files: ["bbbbbbbb"] }]), wf)!;
+    expect([...focus.files.keys()]).toEqual(["review"]);
     expect([...focus.files.get("review")!]).toEqual(["aaaaaaaa", "bbbbbbbb"]);
-    const whole = planFocus(stages, marker([{ stage: "review" }]), wf)!;
-    expect(whole.files.has("review")).toBe(false);
-    expect([...whole.stages]).toEqual(["review"]);
+    expect(planFocus(stages, marker([{ stage: "review" }]), wf)).toBeNull();
+    // A stage that failed whole as well as by batches (two units of one stage) has no batch to put first.
+    expect(planFocus(stages, marker([{ stage: "review", batch: 2, files: ["aaaaaaaa"] }, { stage: "review" }]), wf)).toBeNull();
+  });
+
+  it("a unit named like a command stage but carrying batches puts nothing first", () => {
+    expect(planFocus(stages, marker([{ stage: "unit", batch: 1, files: ["aaaaaaaa"] }]), wf)).toBeNull();
+  });
+
+  it("the workflow hash: groups that the old modes could say hash as those modes; a moved border between two parallel groups changes it", () => {
+    const withGroups = (groups: number[]) => repo(groups.map((g, i) => ({ ...command(`s${i}`), group: g })));
+    const withModes = (modes: string[]) => repo(modes.map((m, i) => ({ ...command(`s${i}`), mode: m })));
+    expect(workflowHash(withGroups([1, 1, 2]), settings)).toBe(workflowHash(withModes(["async", "async", "sync"]), settings));
+    expect(workflowHash(withGroups([1, 1, 2, 2]), settings)).not.toBe(workflowHash(withGroups([1, 1, 1, 1]), settings));
   });
 });

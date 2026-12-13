@@ -232,7 +232,7 @@ describe("updater daemon", () => {
     expect(h.docker.byName("reviewbot")!.Image).toBe("sha256:new");
     expect(h.status().handled).toBe("a1");
     expect(existsSync(path.join(h.stateDir, "request"))).toBe(false);
-    expect(h.log()).toContain("update requested from the admin UI");
+    expect(h.log()).toContain("update requested by ReviewBot");
   });
 
   it("waits for the window, which Update now ignores", async () => {

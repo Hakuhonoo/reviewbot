@@ -167,6 +167,11 @@ export class Docker {
     await this.call("POST", `/containers/${encodeURIComponent(id)}/stop?${q({ t: seconds })}`, { timeoutMs: (seconds + 30) * 1000 });
   }
 
+  /** Changes the resources of a running container (`docker update`): only the fields given. */
+  async update(id: string, resources: Record<string, number>): Promise<void> {
+    await this.call("POST", `/containers/${encodeURIComponent(id)}/update`, { body: resources });
+  }
+
   async rename(id: string, name: string): Promise<void> {
     await this.call("POST", `/containers/${encodeURIComponent(id)}/rename?${q({ name })}`);
   }

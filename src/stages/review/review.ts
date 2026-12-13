@@ -1,7 +1,8 @@
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
-import type { AiProvider, ReviewStage } from "../../config/schema.js";
-import { DEFAULT_TOOL_BATCH_MEMORY_MB, type AiProviderModule } from "../../ai/provider.js";
+import { stageProviderIds, type AiProvider, type ReviewStage } from "../../config/schema.js";
+import { DEFAULT_TOOL_BATCH_MEMORY_MB, type AiProviderModule, type ToolReviewer } from "../../ai/provider.js";
+import { providerCooldowns } from "../../core/provider-cooldowns.js";
 import { providerModule } from "../../ai/registry.js";
 import { apiReviewBatch } from "./api-review.js";
 import { readTreeFile, treeEntryExists } from "./tree-file.js";
@@ -24,7 +25,7 @@ import {
   type Batch,
   type BatchResult,
 } from "./plan.js";
-import { gradeVerdict, redactVerdict, severityRank } from "./verdict.js";
+import { gradeVerdict, redactVerdict } from "./verdict.js";
 
 /**
  * An AI provider (src/ai/providers/) reviews the change in batches of about `batchLines` diff
@@ -80,25 +81,44 @@ async function prepareChange(ctx: StageContext, stage: ReviewStage): Promise<Pre
   }
 }
 
-/** The provider of a review stage: its own, or the default one. */
-export function stageProvider(ctx: Pick<StageContext, "settings">, stage: ReviewStage): AiProvider {
-  const id = stage.provider || ctx.settings.defaultAiProvider;
-  const provider = ctx.settings.aiProviders.find((p) => p.id === id);
-  if (!provider) throw new ReviewUnavailable(`AI provider "${id}" does not exist`);
-  return provider;
+/** A provider a review stage can try, with what it needs to review. */
+type Candidate = { provider: AiProvider; module: AiProviderModule; key?: string; model: string; tools: ToolReviewer | null; memKey: string; memoryMb: number };
+
+/**
+ * The providers a review stage tries, first to last: the one it names (alone), else the review order
+ * (stageProviderIds). One that does not exist, is not installed or has no key it needs is left out
+ * with a line in the log; with none left the review cannot run.
+ */
+export function stageProviders(ctx: Pick<StageContext, "settings" | "aiKey">, stage: ReviewStage): { usable: { provider: AiProvider; module: AiProviderModule; key?: string }[]; problems: string[] } {
+  const usable: { provider: AiProvider; module: AiProviderModule; key?: string }[] = [];
+  const problems: string[] = [];
+  const ids = stageProviderIds(ctx.settings, stage);
+  if (!ids.length) problems.push("the review order names no AI provider (Settings → AI review)");
+  for (const id of ids) {
+    const provider = ctx.settings.aiProviders.find((p) => p.id === id);
+    if (!provider) {
+      problems.push(`AI provider "${id}" does not exist`);
+      continue;
+    }
+    const module = providerModule(provider.kind);
+    if (!module) {
+      problems.push(`${provider.name} is of kind "${provider.kind}", which is not installed (src/ai/providers/)`);
+      continue;
+    }
+    const key = ctx.aiKey(provider.id);
+    if (module.needsKey && !key) {
+      problems.push(`no API key for ${provider.name} (Settings → AI review)`);
+      continue;
+    }
+    usable.push({ provider, module, key });
+  }
+  return { usable, problems };
 }
 
 export async function runReviewStage(ctx: StageContext, stage: ReviewStage): Promise<StageOutcome> {
-  let provider: AiProvider;
-  try {
-    provider = stageProvider(ctx, stage);
-  } catch (error) {
-    return { state: "error", description: `Review could not run: ${(error as Error).message}` };
-  }
-  const module: AiProviderModule | undefined = providerModule(provider.kind);
-  if (!module) return { state: "error", description: `Review could not run: ${provider.name} is of kind "${provider.kind}", which is not installed (src/ai/providers/)` };
-  const key = ctx.aiKey(provider.id);
-  if (module.needsKey && !key) return { state: "error", description: `Review could not run: no API key for ${provider.name} (Settings → AI review)` };
+  const { usable, problems } = stageProviders(ctx, stage);
+  if (!usable.length) return { state: "error", description: `Review could not run: ${problems[0] ?? "no AI provider"}` };
+  for (const problem of problems) ctx.log(`left out of the review order: ${problem}\n`);
   await ctx.progress("Preparing the review batches");
   let change: PreparedChange;
   try {
@@ -107,118 +127,186 @@ export async function runReviewStage(ctx: StageContext, stage: ReviewStage): Pro
     if (error instanceof ReviewUnavailable) return { state: "error", description: `Review could not run: ${error.message}` };
     throw error;
   }
-  // Incremental retries: first only the batches that failed last time, then the rest (see src/core/retry.ts).
-  const onlyFiles = ctx.focus?.files;
-  const earlier = new Map((ctx.focus?.earlier ?? []).map((r) => [r.batch.index, r]));
-  /** A result of the first part, for a batch planned exactly the same way again. */
-  const reused = (b: Batch) => {
-    const r = earlier.get(b.index);
-    return r && r.batch.files.length === b.files.length && r.batch.files.every((f, i) => f === b.files[i]) ? r : undefined;
-  };
-  const todo = onlyFiles ? change.batches.filter((b) => b.files.some((f) => onlyFiles.has(pathHash(f)))) : change.batches.filter((b) => !reused(b));
+  // Incremental retries (src/core/retry.ts): the batches with a file that failed last time first. When
+  // they all pass, the others follow at once in this same stage run: the review needs nothing from the
+  // other stages of the retry, so it never waits for them. When one still fails, the others are not reviewed.
+  const retried = ctx.focus?.files;
+  const first = retried ? change.batches.filter((b) => b.files.some((f) => retried.has(pathHash(f)))) : [];
+  const others = change.batches.filter((b) => !first.includes(b));
   try {
-    if (onlyFiles && !todo.length) {
-      ctx.log("none of the batches that failed last time is in this change; the whole review runs with the rest\n");
-      return { state: "success", description: "No earlier failing batch in this change", batches: [] };
+    if (retried && !first.length) ctx.log("none of the batches that failed last time is in this change; the whole review runs\n");
+    // Each candidate's tools are loaded and prepared once per review; a tool provider's batch also counts
+    // against the review memory budget with what its batches were measured to take (an API batch takes none).
+    const candidates: Candidate[] = [];
+    const prepared = new Set<ToolReviewer>();
+    for (const { provider, module, key } of usable) {
+      const tools = module.tools ? await module.tools() : null;
+      if (tools && !prepared.has(tools)) {
+        tools.prepare?.(ctx, change.dir);
+        prepared.add(tools);
+      }
+      // A stage's own model applies when the stage reviews with one provider (named, or a review order
+      // of one, as with the default provider before): with several, model names differ between them.
+      const model = usable.length === 1 && stageProviderIds(ctx.settings, stage).length === 1 ? stage.model || provider.model : provider.model;
+      const memKey = memoryKey(provider.kind, model);
+      const estimate = tools ? reviewMemory.estimate(memKey, module.batchMemoryMb ?? DEFAULT_TOOL_BATCH_MEMORY_MB) : null;
+      if (estimate) ctx.log(`${provider.name}: about ${estimate.mb} MB per batch (${estimate.learned ? `learned from ${estimate.measured} measured batches` : `the provider's estimate${estimate.measured ? `, ${estimate.measured} of ${MIN_SAMPLES} batches measured` : ""}`})\n`);
+      candidates.push({ provider, module, key, model, tools, memKey, memoryMb: estimate?.mb ?? 0 });
     }
-    const tools = module.tools ? await module.tools() : null;
-    tools?.prepare?.(ctx, change.dir);
-    const part = onlyFiles ? `, first the ${todo.length} that failed last time` : todo.length < change.batches.length ? `, ${change.batches.length - todo.length} already reviewed in this run` : "";
-    ctx.log(`review by ${provider.name} (${stage.model || provider.model}): ${change.files} changed files, ${change.batches.length} batches${part}, ${change.skipped.length} skipped\n`);
+    if (stage.model && candidates.length > 1) ctx.log(`the stage's model ${stage.model} is not used: each provider of the review order reviews with its own model (name one provider in the stage to use it)\n`);
+    const names = candidates.map((c) => c.provider.name).join(" → ");
+    const part = first.length ? `, first the ${first.length} that failed last time` : "";
+    ctx.log(`review by ${candidates.length > 1 ? `the review order ${names}` : `${names} (${candidates[0].model})`}: ${change.files} changed files, ${change.batches.length} batches${part}, ${change.skipped.length} skipped\n`);
     const progress: ReviewProgress = {
       batches: change.batches.length,
-      // Batches reviewed in the first part of the run count as done; the rest of a first part waits for later.
-      batchesDone: onlyFiles ? 0 : change.batches.length - todo.length,
+      batchesDone: 0,
       reviewing: [],
       lines: change.batches.reduce((sum, b) => sum + b.lines, 0),
-      linesRead: change.batches.reduce((sum, b) => sum + (reused(b)?.fullyRead && !onlyFiles ? b.lines : 0), 0),
+      linesRead: 0,
       files: change.files,
       skippedFiles: change.skipped.length,
-      ...(onlyFiles ? { retry: { batches: todo.length, lines: todo.reduce((sum, b) => sum + b.lines, 0) } } : {}),
-      ...(!onlyFiles && todo.length < change.batches.length ? { earlier: change.batches.length - todo.length } : {}),
+      // While the batches that failed last time are reviewed, the UI counts against them alone.
+      ...(first.length ? { retry: { batches: first.length, lines: first.reduce((sum, b) => sum + b.lines, 0) } } : {}),
     };
     ctx.detail({ review: progress });
-    /** The batches this part reviews: all, or the first part's. */
-    const goal = onlyFiles ? todo.length : change.batches.length;
-    const model = stage.model || provider.model;
-    // Every batch counts against maxParallelBatches. A tool provider's batch runs a process here, so it
-    // also counts against the review memory budget with what such batches were measured to take; an
-    // API batch runs on the provider's machines and takes none of it.
-    const memKey = memoryKey(provider.kind, model);
-    const estimate = tools ? reviewMemory.estimate(memKey, module.batchMemoryMb ?? DEFAULT_TOOL_BATCH_MEMORY_MB) : null;
-    const memoryMb = estimate?.mb ?? 0;
-    if (estimate) ctx.log(`about ${estimate.mb} MB per batch (${estimate.learned ? `learned from ${estimate.measured} measured batches` : `the provider's estimate${estimate.measured ? `, ${estimate.measured} of ${MIN_SAMPLES} batches measured` : ""}`})\n`);
+    /** The batches the review is at now: those that failed last time, then all of them. */
+    let goal = first.length || change.batches.length;
     const runKey = `${ctx.job.repo}#${ctx.job.number}`;
     const reviewingText = () =>
       progress.reviewing.length
-        ? `${provider.name} is reviewing batch${progress.reviewing.length > 1 ? "es" : ""} ${progress.reviewing.join(", ")} of ${change.batches.length}`
-        : `${provider.name}: waiting for a free batch slot (${progress.batchesDone}/${goal} ${onlyFiles ? "batches that failed last time" : "batches"} done)`;
+        ? `${names} ${candidates.length > 1 ? "are" : "is"} reviewing batch${progress.reviewing.length > 1 ? "es" : ""} ${progress.reviewing.join(", ")} of ${change.batches.length}`
+        : `${names}: waiting for a free batch slot (${progress.batchesDone}/${goal} ${progress.retry ? "batches that failed last time" : "batches"} done)`;
+
     /**
-     * One batch: it waits for its turn among all batches (src/core/review-slots.ts), then
-     * the provider reviews it. Batches run in parallel, so each one's log is kept and written in one
-     * piece when it is done; a review of one batch only writes straight to the log.
+     * One provider reviews one batch: it waits for its turn among all batches (src/core/review-slots.ts),
+     * then reviews. Null: cancelled while waiting. "cooling": while it waited, the provider hit a limit
+     * on another batch, and another provider is left to ask.
      */
-    const reviewOne = async (batch: PreparedBatch): Promise<BatchResult | null> => {
-      const lines: string[] = [];
-      const log = todo.length === 1 ? ctx.log : (text: string) => void lines.push(text);
+    const reviewWith = async (c: Candidate, batch: PreparedBatch, log: (text: string) => void, canHandOver: boolean): Promise<BatchResult | "cooling" | null> => {
       const waitedFrom = Date.now();
       let release: () => void;
       try {
-        release = await reviewSlots.acquire(runKey, { memoryMb, budgetMb: ctx.settings.reviewMemoryBudgetMb, maxBatches: ctx.settings.maxParallelBatches }, ctx.signal);
+        release = await reviewSlots.acquire(runKey, { memoryMb: c.memoryMb, budgetMb: ctx.settings.reviewMemoryBudgetMb, maxBatches: ctx.settings.maxParallelBatches }, ctx.signal);
       } catch {
-        return null; // cancelled while waiting
+        return null;
       }
-      const sampler = tools ? new PeakSampler() : null;
+      if (canHandOver && providerCooldowns.get(c.provider.id)) {
+        release();
+        return "cooling";
+      }
+      const sampler = c.tools ? new PeakSampler() : null;
+      // Listed as being reviewed only while it holds a slot.
+      progress.reviewing = [...progress.reviewing, batch.index].sort((a, b) => a - b);
+      ctx.detail({ review: progress });
+      await ctx.progress(reviewingText());
       try {
         const waited = Math.round((Date.now() - waitedFrom) / 1000);
         if (waited >= 5) log(`batch ${batch.index}: waited ${waited}s for a free batch slot\n`);
-        progress.reviewing = [...progress.reviewing, batch.index].sort((a, b) => a - b);
-        ctx.detail({ review: progress });
-        await ctx.progress(reviewingText());
         const batchCtx: StageContext = { ...ctx, log };
-        const result = tools
-          ? await tools.reviewBatch({ ctx: batchCtx, stage, provider, key, model, changeDir: change.dir, batches: change.batches.length, batch, watchProcess: (pid) => sampler?.watch(pid) })
-          : await apiReviewBatch(batchCtx, { provider, key, model, instructions: stage.instructions, timeoutMinutes: stage.timeoutMinutes, batch, batches: change.batches.length });
-        // Findings below the minimum severity neither block nor get posted; the run log keeps them.
-        const below = result.review.verdict === "not_reviewed" ? [] : result.review.comments.filter((c) => severityRank(c.severity) < severityRank(ctx.settings.minSeverity));
-        if (below.length) log(`batch ${batch.index}: ${below.length} finding(s) below severity ${ctx.settings.minSeverity}, not posted:\n`);
-        for (const c of below) log(`- [${c.severity}] ${ctx.redact(c.path)}:${c.line} ${ctx.redact(c.body)}\n`);
-        if (result.fullyRead) progress.linesRead += batch.lines;
-        return { ...result, review: gradeVerdict(result.review, ctx.settings.minSeverity) };
+        const result = c.tools
+          ? await c.tools.reviewBatch({ ctx: batchCtx, stage, provider: c.provider, key: c.key, model: c.model, changeDir: change.dir, batches: change.batches.length, batch, watchProcess: (pid) => sampler?.watch(pid) })
+          : await apiReviewBatch(batchCtx, { provider: c.provider, key: c.key, model: c.model, instructions: stage.instructions, timeoutMinutes: stage.timeoutMinutes, batch, batches: change.batches.length, canHandOver });
+        // Marked before the slot is free: a batch waiting for the slot must already see the cooldown.
+        if (result.unavailable && !ctx.signal.aborted) {
+          const cooldown = providerCooldowns.mark(c.provider.id, result.unavailable.reason, result.unavailable.retryAfterMs);
+          log(`batch ${batch.index}: ${c.provider.name} is skipped until ${new Date(cooldown.until).toISOString().slice(11, 16)} UTC\n`);
+        }
+        return result;
       } finally {
         release();
+        progress.reviewing = progress.reviewing.filter((i) => i !== batch.index);
+        ctx.detail({ review: progress });
         const peak = sampler?.stop() ?? null;
         // A cancelled batch was cut short: its peak says nothing about a whole one.
         if (peak !== null && !ctx.signal.aborted) {
-          reviewMemory.record(memKey, peak);
-          log(`batch ${batch.index}: peak memory ${Math.round(peak)} MB\n`);
+          reviewMemory.record(c.memKey, peak);
+          log(`batch ${batch.index}: peak memory ${Math.round(peak)} MB (${c.provider.name})\n`);
         }
+      }
+    };
+
+    /**
+     * One batch, through the review order: a provider that could not review it (a limit, an error, no
+     * proof it read every line) hands it to the next one. A provider that requested changes never
+     * does: findings are a result, and asking on until one approves would weaken the merge gate.
+     * Providers cooling down after a limit are skipped while another one is left to ask.
+     */
+    const reviewOne = async (batch: PreparedBatch): Promise<BatchResult | null> => {
+      const lines: string[] = [];
+      const log = change.batches.length === 1 ? ctx.log : (text: string) => void lines.push(text);
+      try {
+        const handedOver: { provider: string; reason: string }[] = [];
+        let last: BatchResult | null = null;
+        for (let i = 0; i < candidates.length; i++) {
+          if (ctx.signal.aborted) return null;
+          const c = candidates[i];
+          const isLast = i === candidates.length - 1;
+          // The last provider is asked even while cooling down: no one is left to hand the batch to.
+          const result = isLast || !providerCooldowns.get(c.provider.id) ? await reviewWith(c, batch, log, !isLast) : "cooling";
+          if (!result) return null;
+          if (result === "cooling") {
+            const until = new Date(providerCooldowns.get(c.provider.id)?.until ?? Date.now()).toISOString().slice(11, 16);
+            log(`batch ${batch.index}: ${c.provider.name} is limited until ${until} UTC; asking ${candidates[i + 1].provider.name}\n`);
+            handedOver.push({ provider: c.provider.id, reason: `limited until ${until} UTC` });
+            continue;
+          }
+          last = { ...result, provider: c.provider.id, ...(handedOver.length ? { handedOver: [...handedOver] } : {}) };
+          // Done: a review that read every line and gave a verdict, or requested changes (which never hand over).
+          if ((result.fullyRead && result.review.verdict !== "not_reviewed") || result.review.verdict === "request_changes" || ctx.signal.aborted) break;
+          const reason = result.unavailable?.reason ?? (result.review.summary.split("\n")[0] || "not reviewed").slice(0, 300);
+          handedOver.push({ provider: c.provider.id, reason });
+          if (!isLast) log(`batch ${batch.index}: ${c.provider.name} could not review it; handing it to ${candidates[i + 1].provider.name}\n`);
+        }
+        if (!last) return null;
+        if (candidates.length > 1) {
+          const name = (id: string) => candidates.find((x) => x.provider.id === id)?.provider.name ?? id;
+          const entry = { batch: batch.index, provider: name(last.provider ?? ""), ...(handedOver.length ? { handedOver: handedOver.map((h) => ({ provider: name(h.provider), reason: h.reason })) } : {}) };
+          progress.reviewedBy = [...(progress.reviewedBy ?? []).filter((e) => e.batch !== batch.index), entry].sort((a, b) => a.batch - b.batch);
+        }
+        // Findings below the minimum severity do not block, but they are kept and posted with their severity.
+        if (last.fullyRead) progress.linesRead += batch.lines;
+        return { ...last, review: gradeVerdict(last.review, ctx.settings.minSeverity) };
+      } finally {
         if (lines.length) ctx.log(lines.join(""));
-        progress.reviewing = progress.reviewing.filter((i) => i !== batch.index);
         progress.batchesDone += 1;
         ctx.detail({ review: progress });
         if (!ctx.signal.aborted && progress.batchesDone < goal) await ctx.progress(reviewingText());
       }
     };
-    await ctx.progress(reviewingText());
-    const settled = await Promise.allSettled(todo.map(reviewOne));
+    /** Reviews `batches` at the same time; their results in batch order, whichever finished first. */
+    const reviewBatches = async (batches: readonly PreparedBatch[]) => {
+      await ctx.progress(reviewingText());
+      const settled = await Promise.allSettled(batches.map(reviewOne));
+      // A batch that threw is a ReviewBot error: it fails the stage as it did when batches ran one by one.
+      const thrown = settled.find((s) => s.status === "rejected");
+      if (thrown && !ctx.signal.aborted) throw thrown.reason;
+      return settled.flatMap((s) => (s.status === "fulfilled" && s.value ? [s.value] : [])).sort((a, b) => a.batch.index - b.batch.index);
+    };
+    let results: BatchResult[] = [];
+    /** Only the batches that failed last time were reviewed: they still fail, so the others are not. */
+    let partial = false;
+    if (first.length) {
+      results = await reviewBatches(first);
+      if (ctx.signal.aborted) return { state: "failure", description: "Cancelled" };
+      const passed = results.length === first.length && results.every((r) => r.fullyRead && r.review.verdict === "approve" && r.review.blockingIssues === 0);
+      if (passed && others.length) ctx.log("the batches that failed last time pass; reviewing the others\n");
+      partial = !passed;
+      delete progress.retry;
+      goal = change.batches.length;
+      ctx.detail({ review: progress });
+    }
+    if (!partial && others.length) results = [...results, ...(await reviewBatches(others))].sort((a, b) => a.batch.index - b.batch.index);
     if (ctx.signal.aborted) return { state: "failure", description: "Cancelled" };
-    // A batch that threw is a ReviewBot error: it fails the stage as it did when batches ran one by one.
-    const thrown = settled.find((s) => s.status === "rejected");
-    if (thrown) throw thrown.reason;
-    // In batch order, whichever finished first.
-    const results = settled.flatMap((s) => (s.status === "fulfilled" && s.value ? [s.value] : [])).sort((a, b) => a.batch.index - b.batch.index);
-    // The whole review covers every planned batch: reviewed now or, unchanged, in the first part.
-    const all = onlyFiles
+    // The whole review covers every planned batch; one without a result was not reviewed.
+    const all = partial
       ? results
       : change.batches.map(
           (b) =>
-            reused(b) ??
             results.find((r) => r.batch.index === b.index) ?? { batch: b, fullyRead: false, review: { verdict: "not_reviewed" as const, blockingIssues: 0, summary: `Batch ${b.index}: not reviewed.`, comments: [] } }
         );
-    let review = combineBatchResults(all, onlyFiles ? [] : change.skipped);
+    let review = combineBatchResults(all, partial ? [] : change.skipped);
     // The lockfile check belongs to the whole review, not to the batches retried first.
-    if (!onlyFiles && stage.lockfileCheck && change.skipped.includes("package-lock.json")) {
+    if (!partial && stage.lockfileCheck && change.skipped.includes("package-lock.json")) {
       // Read like any file of the untrusted tree (no links, bounded); one that cannot be read that way fails closed.
       const lockText = readTreeFile(ctx.tree, "package-lock.json", 64 * 1024 * 1024);
       review = withLockfileFindings(
@@ -239,7 +327,7 @@ export async function runReviewStage(ctx: StageContext, stage: ReviewStage): Pro
     const count = `${all.length} batch${all.length === 1 ? "" : "es"}`;
     // The findings go into the run report, which ReviewBot posts once every stage is done.
     return approved
-      ? { state: "success", description: onlyFiles ? `Earlier failing batches pass (${count})` : `Approved (${count})`, review, batches: all }
+      ? { state: "success", description: `Approved (${count})`, review, batches: all }
       : { state: "failure", description: `Changes requested · ${review.blockingIssues} finding${review.blockingIssues === 1 ? "" : "s"}`, review, batches: all };
   } finally {
     rmSync(change.dir, { recursive: true, force: true });

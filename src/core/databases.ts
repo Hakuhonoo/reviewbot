@@ -23,7 +23,10 @@ import { run } from "./run.js";
  *
  * Pull request code never gets the server's admin account. Each database has a role of its own
  * (same name, random password, no superuser, no CREATEDB or CREATEROLE) that owns it, and nobody
- * else may connect to it: a run reaches its own databases only. The admin password is random, kept
+ * else may connect to it: a run reaches its own databases only. A repository's database can let its
+ * role create databases (`createDatabases`, CREATEDB and nothing more): they belong to that role,
+ * other roles are kept out of them (fenceSql, again and again while the role exists), and they are
+ * dropped with it (dropSql finds them by owner), also as leftovers at start. The admin password is random, kept
  * in /data, and reaches psql through its environment (never its command line, which every user in
  * the container can read); the statements go through stdin for the same reason.
  *
@@ -38,6 +41,8 @@ const STALE_MS = 60_000;
 const POLL_MS = 1_000;
 const MAX_NAME = 63;
 const NAME = /^rb_[a-z0-9_]{1,60}$/;
+/** How often the databases made by runs' roles are fenced off again while such a role exists. */
+const FENCE_MS = 1_000;
 
 /**
  * A database's name, also its role's: `rb_<owner>_<repo>_pr<N>[_<stage>]_<id>`, lowercase letters,
@@ -55,7 +60,7 @@ export function databaseName(repo: string, number: number, id: string, stageId?:
 /** What a run needs from the database servers (overridable for tests). */
 export type DatabaseOps = {
   /** Makes a fresh, empty database and its role (dropping leftovers of the same name), starting its server first. */
-  create: (kind: DatabaseKind, name: string, signal: AbortSignal, progress: (text: string) => void) => Promise<void>;
+  create: (kind: DatabaseKind, name: string, signal: AbortSignal, progress: (text: string) => void, options?: DatabaseOptions) => Promise<void>;
   /** Drops it and its role; never stopped from outside (it cleans up after a cancel). */
   drop: (kind: DatabaseKind, name: string) => Promise<void>;
   /** The address the stages get: the database's own role, never the admin account. */
@@ -103,23 +108,73 @@ const psql: SqlRunner = async (admin, sql) => {
   return result.stdout;
 };
 
-/** Makes the database `name` owned by its own role (password `password`), which alone may connect. */
-export function createSql(name: string, password: string): string {
+/** What a database's role may do besides using its own database. */
+export type DatabaseOptions = {
+  /** CREATEDB: it may create databases of its own (they are fenced off and dropped with it). */
+  createDatabases?: boolean;
+};
+
+/**
+ * Makes the database `name` owned by its own role (password `password`), which alone may connect.
+ * With `createDatabases` the role may also create databases; each belongs to it (it cannot give one
+ * to another role) and is dropped with it (dropSql). PostgreSQL lets every role connect to a new
+ * database, so while such a role exists `fenceSql` runs again and again to take that back.
+ */
+export function createSql(name: string, password: string, options: DatabaseOptions = {}): string {
   if (!NAME.test(name) || !/^[a-f0-9]{32,}$/.test(password)) throw new Error(`invalid database name or password for ${name}`);
+  const createdb = options.createDatabases ? "CREATEDB" : "NOCREATEDB";
   // One statement per line: psql runs them one by one (CREATE DATABASE cannot run in a transaction).
   return [
-    `DROP DATABASE IF EXISTS ${name} WITH (FORCE);`,
-    `DROP ROLE IF EXISTS ${name};`,
-    `CREATE ROLE ${name} LOGIN PASSWORD '${password}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 100;`,
+    // A leftover of the same name, with the databases its role made.
+    dropSql(name).trimEnd(),
+    `CREATE ROLE ${name} LOGIN PASSWORD '${password}' NOSUPERUSER ${createdb} NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 100;`,
     `CREATE DATABASE ${name} OWNER ${name};`,
     `REVOKE ALL ON DATABASE ${name} FROM PUBLIC;`,
     "",
   ].join("\n");
 }
 
+/**
+ * Drops the database `name`, every database its role made, and the role: first the role may no
+ * longer log in or create databases and its sessions end, so it cannot make a new one meanwhile.
+ * The databases it made are found by their owner (pg_database.datdba); their names are its choice,
+ * so psql quotes them itself (format %I) and runs each statement on its own (\gexec, outside a
+ * transaction). A template cannot be dropped, and the role may have made one: that flag goes first.
+ */
 export function dropSql(name: string): string {
   if (!NAME.test(name)) throw new Error(`invalid database name ${name}`);
-  return `DROP DATABASE IF EXISTS ${name} WITH (FORCE);\nDROP ROLE IF EXISTS ${name};\n`;
+  return [
+    `DO $$BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${name}') THEN ALTER ROLE ${name} NOLOGIN NOCREATEDB; END IF; END$$;`,
+    `SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename = '${name}';`,
+    `SELECT format('ALTER DATABASE %I IS_TEMPLATE false', d.datname) FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba WHERE r.rolname = '${name}' AND d.datistemplate`,
+    "\\gexec",
+    `DROP DATABASE IF EXISTS ${name} WITH (FORCE);`,
+    `SELECT format('DROP DATABASE IF EXISTS %I WITH (FORCE)', d.datname) FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba WHERE r.rolname = '${name}'`,
+    "\\gexec",
+    `DROP ROLE IF EXISTS ${name};`,
+    "",
+  ].join("\n");
+}
+
+/**
+ * Keeps every database owned by the given roles (the live runs' own, never another role of the
+ * server) its role's alone: takes back what PUBLIC and other roles were given (a new database lets
+ * every role connect), ends the sessions of other roles in it, and keeps it from being a template
+ * (which any role with CREATEDB could copy).
+ */
+export function fenceSql(roles: readonly string[]): string {
+  if (!roles.length || roles.some((r) => !NAME.test(r))) throw new Error("fenceSql needs the names of runs' roles");
+  return `DO $$DECLARE d record; g record; BEGIN
+FOR d IN SELECT db.oid, db.datname, db.datdba, db.datistemplate, db.datacl, r.rolname FROM pg_database db JOIN pg_roles r ON r.oid = db.datdba WHERE r.rolname IN (${roles.map((r) => `'${r}'`).join(", ")}) LOOP
+  FOR g IN SELECT DISTINCT a.grantee FROM aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a WHERE a.grantee <> d.datdba LOOP
+    IF g.grantee = 0 THEN EXECUTE format('REVOKE ALL ON DATABASE %I FROM PUBLIC CASCADE', d.datname);
+    ELSE EXECUTE format('REVOKE ALL ON DATABASE %I FROM %I CASCADE', d.datname, (SELECT rolname FROM pg_roles WHERE oid = g.grantee)); END IF;
+  END LOOP;
+  IF d.datistemplate THEN EXECUTE format('ALTER DATABASE %I IS_TEMPLATE false', d.datname); END IF;
+  PERFORM pg_terminate_backend(a.pid) FROM pg_stat_activity a WHERE a.datid = d.oid AND a.usename <> d.rolname AND a.pid <> pg_backend_pid();
+END LOOP;
+END$$;
+`;
 }
 
 /** The admin password of the built-in servers: made once (random), kept in /data for the bot alone. */
@@ -137,6 +192,10 @@ export class DatabaseServers extends EventEmitter implements DatabaseOps {
   private readonly live = new Map<DatabaseKind, Map<string, string>>();
   private readonly lastUsed = new Map<DatabaseKind, number>();
   private readonly ready = new Set<DatabaseKind>();
+  /** Live databases whose role may create databases, by kind: while there are any, fenceSql runs. */
+  private readonly creators = new Map<DatabaseKind, Set<string>>();
+  private readonly fences = new Map<DatabaseKind, NodeJS.Timeout>();
+  private readonly fencing = new Set<DatabaseKind>();
   private written = "";
   private timer: NodeJS.Timeout | null = null;
 
@@ -153,7 +212,10 @@ export class DatabaseServers extends EventEmitter implements DatabaseOps {
     super();
     this.setMaxListeners(100);
     if (!/^[a-f0-9]{32,128}$/.test(adminPassword)) throw new Error("the database admin password must be 32 to 128 hex characters");
-    for (const kind of DATABASE_SERVER_KINDS) this.live.set(kind, new Map());
+    for (const kind of DATABASE_SERVER_KINDS) {
+      this.live.set(kind, new Map());
+      this.creators.set(kind, new Set());
+    }
   }
 
   /** Drops databases left behind by runs that did not finish (a restart), then keeps the wanted file current. */
@@ -166,6 +228,39 @@ export class DatabaseServers extends EventEmitter implements DatabaseOps {
 
   stop(): void {
     if (this.timer) clearInterval(this.timer);
+    for (const timer of this.fences.values()) clearInterval(timer);
+    this.fences.clear();
+  }
+
+  /**
+   * Takes back, once, what other roles were given on the databases the live runs' roles own (see fenceSql).
+   * Never two at once; a failure is logged and the next round tries again.
+   */
+  async fence(kind: DatabaseKind): Promise<void> {
+    // The roles of this ReviewBot's live databases only: a server of your own may have other rb_ roles.
+    const roles = [...this.live.get(kind)!.keys()];
+    if (this.fencing.has(kind) || !this.ready.has(kind) || !roles.length) return;
+    this.fencing.add(kind);
+    try {
+      await this.sql(this.admin(kind), fenceSql(roles));
+    } catch (error) {
+      log(`could not fence off the databases made by checks on ${DATABASE_SERVERS[kind].label}: ${errorMessage(error)}`);
+    } finally {
+      this.fencing.delete(kind);
+    }
+  }
+
+  /** Fences again and again while a live database's role may create databases; stops after the last. */
+  private updateFence(kind: DatabaseKind): void {
+    const timer = this.fences.get(kind);
+    if (this.creators.get(kind)!.size && !timer) {
+      const t = setInterval(() => void this.fence(kind), FENCE_MS);
+      t.unref();
+      this.fences.set(kind, t);
+    } else if (!this.creators.get(kind)!.size && timer) {
+      clearInterval(timer);
+      this.fences.delete(kind);
+    }
   }
 
   private admin(kind: DatabaseKind): AdminConnection {
@@ -255,20 +350,25 @@ export class DatabaseServers extends EventEmitter implements DatabaseOps {
     throw new Error(`${label} did not start within ${START_TIMEOUT_MS / 60_000} min`);
   }
 
-  async create(kind: DatabaseKind, name: string, signal: AbortSignal, progress: (text: string) => void): Promise<void> {
+  async create(kind: DatabaseKind, name: string, signal: AbortSignal, progress: (text: string) => void, options: DatabaseOptions = {}): Promise<void> {
     // Counted before the start, so the server is not stopped while this run waits for it.
     const password = randomBytes(24).toString("hex");
     this.live.get(kind)!.set(name, password);
     await this.ensure(kind, signal, progress);
     if (signal.aborted) throw signal.reason;
+    // Fenced from before its role exists, so a database it makes is never open for long.
+    if (options.createDatabases) {
+      this.creators.get(kind)!.add(name);
+      this.updateFence(kind);
+    }
     try {
-      await this.sql(this.admin(kind), createSql(name, password));
+      await this.sql(this.admin(kind), createSql(name, password, options));
     } catch (error) {
       // The server may have gone (stopped, restarted): ask for it again once before giving up.
       if (!this.ready.has(kind)) throw error;
       this.ready.delete(kind);
       await this.ensure(kind, signal, progress);
-      await this.sql(this.admin(kind), createSql(name, password));
+      await this.sql(this.admin(kind), createSql(name, password, options));
     }
     this.emit("change");
   }
@@ -278,6 +378,8 @@ export class DatabaseServers extends EventEmitter implements DatabaseOps {
       if (this.ready.has(kind)) await this.sql(this.admin(kind), dropSql(name));
     } finally {
       this.live.get(kind)!.delete(name);
+      this.creators.get(kind)!.delete(name);
+      this.updateFence(kind);
       this.lastUsed.set(kind, this.now());
       this.writeWanted();
       this.emit("change");

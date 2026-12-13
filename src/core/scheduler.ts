@@ -1,30 +1,23 @@
 /**
  * Which stages of a job start when. Pure, so it is unit-tested.
  *
- * The list runs top to bottom. Neighbouring async stages form a group that runs in parallel. A sync
- * stage is a step of its own: it starts only after every stage before it succeeded, and nothing
- * after it starts until it succeeded. So `async async sync async` runs as [0 ∥ 1] → [2] → [3].
- * After the first failure nothing new starts.
+ * The stages run in groups, one group after another (the list is in group order): every stage of a
+ * group starts at once, and the next group starts only when every stage of this one succeeded. So
+ * groups `1 1 2 3` run as [0 ∥ 1] → [2] → [3]. After the first failure nothing new starts.
  */
 export type StageState = "pending" | "running" | "success" | "failure" | "error" | "cancelled" | "skipped";
-export type StageMode = "sync" | "async";
 
 export const isFinished = (s: StageState) => s !== "pending" && s !== "running";
 export const isFailed = (s: StageState) => s === "failure" || s === "error" || s === "cancelled";
 
-/** Indexes of the stages that should start now. */
-export function stagesToStart(modes: readonly StageMode[], states: readonly StageState[]): number[] {
+/** Indexes of the stages that should start now; `groups` are the stages' group numbers, in list order. */
+export function stagesToStart(groups: readonly number[], states: readonly StageState[]): number[] {
   if (states.some(isFailed)) return [];
+  // The first group not yet all passed is the one that runs: the groups before it all succeeded.
+  const open = groups.findIndex((_, i) => states[i] !== "success");
+  if (open < 0) return [];
   const start: number[] = [];
-  for (let i = 0; i < modes.length; i++) {
-    if (modes[i] === "async") {
-      if (states[i] === "pending") start.push(i);
-      continue;
-    }
-    if (states[i] === "pending" && states.slice(0, i).every((s) => s === "success")) start.push(i);
-    // The stages after a sync stage wait until it succeeded.
-    if (states[i] !== "success") break;
-  }
+  for (let i = 0; i < groups.length; i++) if (groups[i] === groups[open] && states[i] === "pending") start.push(i);
   return start;
 }
 
@@ -32,9 +25,9 @@ export function stagesToStart(modes: readonly StageMode[], states: readonly Stag
  * The job is over when nothing runs and nothing more can start. Stages that never started after a
  * failure are then reported as skipped.
  */
-export function isJobDone(modes: readonly StageMode[], states: readonly StageState[]): boolean {
+export function isJobDone(groups: readonly number[], states: readonly StageState[]): boolean {
   if (states.some((s) => s === "running")) return false;
-  return stagesToStart(modes, states).length === 0;
+  return stagesToStart(groups, states).length === 0;
 }
 
 export function jobSucceeded(states: readonly StageState[]): boolean {

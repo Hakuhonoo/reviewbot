@@ -9,6 +9,7 @@ import { isEligiblePullRequest, needsRun, neverSeen, statusContext, type PullReq
 import { executeJob, type AbortReason, type ExecutorDeps } from "./executor.js";
 import { getPullRequest, getStatuses, listOpenPullRequests, setStatus } from "./github.js";
 import { JobQueue, jobKey, type Job } from "./queue.js";
+import { pruneRepoCache } from "./repo-cache.js";
 import type { RunStore } from "./runs.js";
 
 type Forwarder = {
@@ -69,12 +70,35 @@ export class Bot extends EventEmitter {
       if (run.status === "running" && this.controllers.has(jobKey(run))) this.runIds.set(jobKey(run), run.id);
     });
     config.on("change", (next: Config) => {
-      this.queue.setPaused(next.settings.paused);
+      this.queue.setPaused(this.inert || next.settings.paused);
       // A raised maxParallelRuns starts more at once; a lowered one lets the running jobs finish.
       this.queue.pump();
       this.reconcileForwarders();
       this.emit("queue");
     });
+  }
+
+  /**
+   * Helper mode (src/helpers/mode.ts): this ReviewBot checks no pull requests of its own. No forwarder
+   * starts (not even on a configuration change), no scan runs, and nothing is queued: a webhook, a
+   * rerun or a scan result is refused. Set before anything else, for the whole process.
+   */
+  private inert = false;
+
+  holdForHelperMode(): void {
+    this.inert = true;
+    this.queue.setPaused(true);
+  }
+
+  /**
+   * Becoming a helper did not happen after all (the main ReviewBot could not be reached): back to
+   * normal. What arrived meanwhile was refused, so the open pull requests are looked at again.
+   */
+  releaseHelperHold(): void {
+    this.inert = false;
+    this.queue.setPaused(this.config.get().settings.paused);
+    this.queue.pump();
+    if (this.started) void this.catchUp("helper mode not entered");
   }
 
   start(): void {
@@ -141,6 +165,7 @@ export class Bot extends EventEmitter {
   }
 
   private enqueue(repo: RepoConfig, pr: PullRequestSummary, why: string): boolean {
+    if (this.inert) return false;
     const key = jobKey({ repo: repo.repo, number: pr.number });
     this.meta.set(key, { title: pr.title, author: pr.author });
     this.heard.add(headKey(pr));
@@ -161,6 +186,7 @@ export class Bot extends EventEmitter {
 
   /** Runs a pull request's current head again, whatever its statuses say. */
   async rerun(repoName: string, number: number): Promise<string> {
+    if (this.inert) throw new Error("This ReviewBot works as a helper: it checks no pull requests of its own (Settings → Work as a helper)");
     const repo = this.config.repo(repoName);
     if (!repo) throw new Error(`${repoName} is not configured`);
     if (!repo.enabled) throw new Error(`${repo.repo} is disabled`);
@@ -170,6 +196,17 @@ export class Bot extends EventEmitter {
     }
     if (this.queue.runningFor(pr)?.sha === pr.headSha) return `#${number} @ ${shortSha(pr.headSha)} is running right now`;
     return this.enqueue(repo, pr, "rerun") ? `queued #${number} @ ${shortSha(pr.headSha)}` : `#${number} @ ${shortSha(pr.headSha)} is already queued`;
+  }
+
+  /** Moves a waiting pull request to `position` in the queue (1 = the next to start). */
+  move(repoName: string, number: number, position: number): string {
+    if (!Number.isInteger(position) || position < 1) throw new Error("position must be a whole number from 1 (the next to start)");
+    const repo = this.config.repo(repoName)?.repo ?? repoName;
+    const at = this.queue.move(repo, number, position - 1);
+    if (at === null) {
+      return this.queue.runningFor({ repo, number }) ? `#${number} is being checked right now, not waiting` : `#${number} is not in the queue`;
+    }
+    return `#${number} is now ${at + 1} of ${this.queue.waiting.length} in the queue`;
   }
 
   /** Drops a waiting pull request or stops its running check. */
@@ -213,10 +250,31 @@ export class Bot extends EventEmitter {
       this.controllers.delete(key);
       this.runIds.delete(key);
     }
+    // Not awaited: measuring a large cache takes a while, and the slot is free for the next job now.
+    void this.pruneCache(job);
+  }
+
+  /**
+   * The repository's cache folder over `repoCacheMaxMb` goes, but only while no other run of the
+   * repository is active (none can be reading or writing it then).
+   */
+  private async pruneCache(job: Job): Promise<void> {
+    const repo = job.repo.toLowerCase();
+    // Every run but this one (the queue's own object): a newer commit of the same pull request,
+    // started while the folder is measured, counts too.
+    const idle = () => !this.queue.running.some((j) => j !== job && j.repo.toLowerCase() === repo);
+    const maxMb = this.config.get().settings.repoCacheMaxMb;
+    try {
+      const result = await (this.executorOverrides.pruneCache ?? pruneRepoCache)(this.env, job.repo, maxMb, idle);
+      if (result.removed) log(`${job.repo}: the cache folder had ${result.sizeMb} MB, more than repoCacheMaxMb (${maxMb} MB): deleted, the next runs fill it again`);
+    } catch (error) {
+      log(`${job.repo}: could not check the size of the cache folder: ${errorMessage(error)}`);
+    }
   }
 
   /** Open pull requests of every enabled repository whose head has no finished result yet. */
   async catchUp(reason: string): Promise<void> {
+    if (this.inert) return;
     for (const repo of this.config.get().repos.filter((r) => r.enabled)) await this.catchUpRepo(repo.repo, reason);
   }
 
@@ -273,7 +331,7 @@ export class Bot extends EventEmitter {
 
   /** One forwarder per enabled repository; started and stopped as the configuration changes. */
   private reconcileForwarders(): void {
-    if (this.stopping) return;
+    if (this.stopping || this.inert) return;
     const wanted = new Set(this.config.get().repos.filter((r) => r.enabled).map((r) => r.repo.toLowerCase()));
     for (const [key, f] of this.forwarders) {
       if (!wanted.has(key)) {

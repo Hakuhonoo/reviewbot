@@ -266,4 +266,40 @@ describe("job queue", () => {
     await queue.idle();
     expect(slots).toEqual([0, 0]);
   });
+
+  it("moves a waiting pull request to a new place; the queue starts them in that order", async () => {
+    const h = harness();
+    let changes = 0;
+    const queue = new JobQueue(h.work, () => undefined, () => void (changes += 1));
+    queue.enqueue(job(1, "a"));
+    queue.enqueue(job(2, "b"));
+    queue.enqueue(job(3, "c"));
+    queue.enqueue(job(4, "d"));
+    const before = changes;
+    expect(queue.move(R, 4, 0)).toBe(0);
+    expect(changes).toBe(before + 1);
+    expect(queue.waiting.map((j) => j.number)).toEqual([4, 2, 3]);
+    // Past the end: last; below zero: first.
+    expect(queue.move(R, 4, 99)).toBe(2);
+    expect(queue.move(R, 3, -5)).toBe(0);
+    expect(queue.waiting.map((j) => j.number)).toEqual([3, 2, 4]);
+    // The running one and an unknown one are not waiting: nothing moves.
+    expect(queue.move(R, 1, 0)).toBeNull();
+    expect(queue.move(R, 9, 0)).toBeNull();
+    expect(queue.running.map((j) => j.number)).toEqual([1]);
+    for (let i = 0; i < 4; i++) await h.release();
+    await queue.idle();
+    expect(h.order).toEqual(["1@a", "3@c", "2@b", "4@d"]);
+  });
+
+  it("a newer commit of a moved pull request keeps the place it was moved to", () => {
+    const queue = new JobQueue(async () => new Promise<void>(() => undefined));
+    queue.enqueue(job(1, "a"));
+    queue.enqueue(job(2, "b"));
+    queue.enqueue(job(3, "c"));
+    queue.move(R, 3, 0);
+    queue.enqueue(job(3, "c2"));
+    queue.enqueue(job(5, "e"));
+    expect(queue.waiting.map((j) => `${j.number}@${j.sha}`)).toEqual(["3@c2", "2@b", "5@e"]);
+  });
 });

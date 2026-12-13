@@ -1,6 +1,8 @@
 import type { CommandStage, Step } from "../config/schema.js";
 import { paths } from "../env.js";
+import { changedFilesPath } from "../core/git.js";
 import { PROCESS_TAG } from "../core/processes.js";
+import { repoCacheDir } from "../core/repo-cache.js";
 import { run } from "../core/run.js";
 import type { StepRun } from "../core/runs.js";
 import type { StageContext, StageOutcome } from "./types.js";
@@ -78,11 +80,17 @@ export function runnerEnv(scope: RunnerScope, workspace: string, layers: readonl
     REVIEWBOT_PR: String(scope.job.number),
     REVIEWBOT_SHA: scope.job.sha,
     REVIEWBOT_BASE_SHA: scope.job.baseSha,
+    // The test merge (HEAD of the workspace): its first parent is REVIEWBOT_BASE_SHA.
+    REVIEWBOT_MERGE_SHA: scope.job.mergeSha,
     REVIEWBOT_STAGE: scope.stageId,
     REVIEWBOT_SLOT: String(scope.job.slot),
     REVIEWBOT_PORT: String(slotPort(scope.job.slot)),
     ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`REVIEWBOT_PORT_${i + 1}`, String(slotPort(scope.job.slot, i + 1))])),
     REVIEWBOT_WORKSPACE: workspace,
+    // What the test merge changes against the base, one path per line (src/core/git.ts changedFiles).
+    REVIEWBOT_CHANGED_FILES: changedFilesPath(workspace),
+    // Kept from run to run, shared by the runs of this repository (src/core/repo-cache.ts).
+    REVIEWBOT_CACHE_DIR: repoCacheDir(scope.env, scope.job.repo),
     ...extraVars,
   };
   const base: NodeJS.ProcessEnv = {
@@ -94,6 +102,8 @@ export function runnerEnv(scope: RunnerScope, workspace: string, layers: readonl
     npm_config_cache: paths(scope.env).npmCache,
     ...vars,
   };
+  // A shard's own values (src/core/executor.ts, runSplit) come in the step's env: they expand in the other values too.
+  for (const layer of layers) for (const [name, value] of Object.entries(layer)) if (/^REVIEWBOT_SHARD(_[A-Z]+)?$/.test(name)) vars[name] = expandVars(value, vars);
   for (const layer of [scope.repo.env, ...layers]) for (const [name, value] of Object.entries(layer)) base[name] = expandVars(value, vars);
   for (const key of Object.keys(base)) if (base[key] === undefined) delete base[key];
   return base;

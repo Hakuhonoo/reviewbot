@@ -85,6 +85,24 @@ export class JobQueue {
     return removed;
   }
 
+  /**
+   * Moves a waiting pull request to `position` (0 = the next to start) among the waiting ones; a
+   * position past the end puts it last. Returns its new position, or null when it is not waiting.
+   * Only the order of the waiting jobs changes: nothing running is touched.
+   */
+  move(repo: string, number: number, position: number): number | null {
+    const key = jobKey({ repo, number });
+    const job = this.pending.get(key);
+    if (!job) return null;
+    const rest = [...this.pending.entries()].filter(([k]) => k !== key);
+    const at = Math.max(0, Math.min(rest.length, Math.floor(position)));
+    rest.splice(at, 0, [key, job]);
+    this.pending.clear();
+    for (const [k, j] of rest) this.pending.set(k, j);
+    this.onChange();
+    return at;
+  }
+
   /** The jobs being checked, in the order they started. */
   get running(): Job[] {
     return [...this.active.values()];

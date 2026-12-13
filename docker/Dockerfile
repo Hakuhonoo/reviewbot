@@ -4,6 +4,8 @@
 ARG PLAYWRIGHT_VERSION=1.61.1
 
 FROM mcr.microsoft.com/playwright:v${PLAYWRIGHT_VERSION}-noble AS build
+# zstd: the tests pack and unpack helper bundles with it, as the image does (src/helpers/bundle.ts).
+RUN apt-get update && apt-get install -y --no-install-recommends zstd && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -18,6 +20,8 @@ COPY scripts ./scripts
 COPY .claude-plugin ./.claude-plugin
 COPY .agents ./.agents
 COPY plugins ./plugins
+# The Windows installer: tests check that it is the one the admin UI makes.
+COPY deploy/install-reviewbot.ps1 deploy/allow-remote-debugging.ps1 ./deploy/
 # What the AI provider folders need in the image (src/ai/providers/<kind>/install.sh), collected
 # apart so the final stage reinstalls only when one of these scripts changes.
 RUN mkdir /provider-install && for d in src/ai/providers/*/; do \
@@ -29,7 +33,7 @@ RUN npm run typecheck && npm test && npm run build && npm prune --omit=dev
 FROM mcr.microsoft.com/playwright:v${PLAYWRIGHT_VERSION}-noble
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends git curl ca-certificates gnupg postgresql-client tini \
+  && apt-get install -y --no-install-recommends git curl ca-certificates gnupg postgresql-client tini zstd \
   && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /usr/share/keyrings/githubcli-archive-keyring.gpg \
   && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" > /etc/apt/sources.list.d/github-cli.list \
   && apt-get update \
