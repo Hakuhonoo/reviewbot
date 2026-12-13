@@ -2,7 +2,7 @@
  * The one queue for every repository. Up to `limit()` pull requests are checked at the same time
  * (the `maxParallelRuns` setting); one pull request is never checked twice at once. A newer commit
  * of a queued pull request replaces the older one and keeps its place; a commit being checked right
- * now is never queued again. A pull request whose older commit is still being checked waits, and the
+ * now is not queued again (unless a newer commit superseded that check and the branch went back). A pull request whose older commit is still being checked waits, and the
  * ones behind it may start first.
  */
 export type Job = {
@@ -42,11 +42,16 @@ export class JobQueue {
     private readonly limit: () => number = () => 1
   ) {}
 
-  /** Queues a head; returns false when it is already queued or being checked. */
-  enqueue(job: Omit<Job, "queuedAt">, why = job.reason): boolean {
+  /**
+   * Queues a head; returns false when it is already queued or being checked. `headNow`: the caller
+   * read the pull request and this is its head now. Only then may the commit being checked replace a
+   * newer one that superseded its check (the branch went back to it): an event alone cannot tell a
+   * revert from a repeated or late delivery, which must never drop the newer commit.
+   */
+  enqueue(job: Omit<Job, "queuedAt">, why = job.reason, headNow = false): boolean {
     const key = jobKey(job);
     if (this.pending.get(key)?.sha === job.sha) return false;
-    if (this.active.get(key)?.sha === job.sha) return false;
+    if (this.active.get(key)?.sha === job.sha && !(headNow && this.pending.has(key))) return false;
     const previous = this.pending.get(key);
     // A newer commit keeps the place of the older one (Map keeps insertion order on overwrite).
     this.pending.set(key, { ...waitingJob(job), reason: why, queuedAt: previous?.queuedAt ?? Date.now() });

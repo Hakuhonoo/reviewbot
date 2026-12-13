@@ -1,11 +1,11 @@
 import { KeyStore } from "../src/ai/keys.js";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { Admin } from "../src/admin.js";
 import { Updater } from "../src/updater/channel.js";
-import { concurrencyRisks, DEFAULT_AI_PROVIDERS, groupStages, parseConfig, stageSchema, type Stage } from "../src/config/schema.js";
+import { concurrencyRisks, databaseMode, DEFAULT_AI_PROVIDERS, groupStages, parseConfig, stageSchema, type Stage } from "../src/config/schema.js";
 import { ConfigStore } from "../src/config/store.js";
 import type { Bot } from "../src/core/bot.js";
 import { RunStore } from "../src/core/runs.js";
@@ -57,6 +57,32 @@ describe("configuration", () => {
       "a and b can run at the same time and share the worktree and the database",
       "c and d can run at the same time and share the worktree and the database",
     ]);
+  });
+});
+
+describe("configuration that cannot be saved or names an Object property", () => {
+  it("keeps the configuration in effect when the write fails", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "reviewbot-config-"));
+    const file = path.join(dir, "config.json");
+    const store = new ConfigStore(file);
+    let changes = 0;
+    store.on("change", () => changes++);
+    // config.json replaced by a folder that is not empty: the rename of the new file fails.
+    rmSync(file);
+    mkdirSync(path.join(file, "x"), { recursive: true });
+    expect(() => store.update((c) => void (c.settings.paused = true))).toThrow();
+    expect(store.get().settings.paused).toBe(false);
+    expect(() => store.replace({ ...store.get(), settings: { ...store.get().settings, paused: true } })).toThrow();
+    expect(store.get().settings.paused).toBe(false);
+    expect(changes).toBe(0);
+  });
+
+  it("rejects constructor as an id, and a stage's databases only count what they set", () => {
+    expect(() => parseConfig({ repos: [{ repo: "acme/app", databases: [{ id: "constructor", kind: "postgresql", env: ["DATABASE_URL"] }] }] })).toThrow();
+    expect(() => parseConfig({ settings: { aiProviders: [{ ...DEFAULT_AI_PROVIDERS[0], id: "constructor" }] } })).toThrow();
+    const stage = stageSchema.parse({ id: "t", kind: "command", steps: [{ name: "x", run: "y" }] }) as Stage;
+    expect(databaseMode(stage, "constructor")).toBe("run");
+    expect(databaseMode(stage, "toString")).toBe("run");
   });
 });
 

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -204,7 +204,7 @@ describe("reading /proc", () => {
     expect(shaky<{ startedAt: number; finishedAt?: number; cpuMs?: number }>([{ startedAt: 1, finishedAt: 2 }])[0].cpuMs).toBeUndefined();
   });
 
-  it.skipIf(process.platform === "win32")("finds the process listening on a port by the socket's inode", () => {
+  it.skipIf(process.platform === "win32")("finds the process listening on a port by the socket's inode", async () => {
     const { root, add } = fakeProc();
     const dir = add(200, { comm: "node", state: "S", uid: 1500, environ: [], cmdline: ["node"] });
     mkdirSync(path.join(dir, "fd"));
@@ -214,13 +214,13 @@ describe("reading /proc", () => {
     // 7531 = 30001, state 0A = LISTEN; a connected socket on the same port (01) does not count.
     writeFileSync(path.join(root, "net", "tcp6"), header + "   0: 00000000000000000000000000000000:7531 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1500        0 777 1\n");
     writeFileSync(path.join(root, "net", "tcp"), header + "   0: 0100007F:7531 0100007F:A000 01 00000000:00000000 00:00000000 00000000  1500        0 778 1\n");
-    expect(procSource(root).listeners(30001)).toEqual([200]);
-    expect(procSource(root).listeners(30002)).toEqual([]);
+    expect(await procSource(root).listeners(30001)).toEqual([200]);
+    expect(await procSource(root).listeners(30002)).toEqual([]);
   });
 
   // The incident: root in the container has no CAP_SYS_PTRACE, so the kernel hides the runner's
   // environ and fds from it; e2e servers outlived their stages and held the slot's ports.
-  it("reads another user's environ through readAs, one batch per user, so its tag is still found", () => {
+  it("reads another user's environ through readAs, one batch per user, so its tag is still found", async () => {
     const { root, add } = fakeProc();
     add(300, { comm: "next-server", state: "S", uid: 1500, environ: [], cmdline: ["next-server"] });
     add(301, { comm: "sh", state: "S", uid: 1500, environ: [], cmdline: ["sh"] });
@@ -229,7 +229,7 @@ describe("reading /proc", () => {
     // Not readable by the bot itself.
     for (const pid of [300, 301, 302]) rmSync(path.join(root, String(pid), "environ"));
     const calls: [number, string[]][] = [];
-    const readAs: ReadAs = (uid, paths) => {
+    const readAs: ReadAs = async (uid, paths) => {
       calls.push([uid, [...paths]]);
       const env: Record<string, string> = {
         [path.join(root, "300", "environ").replaceAll("\\", "/")]: "PORT=30002\0REVIEWBOT_PROCESS=0:run-a:e2e-2\0",
@@ -237,7 +237,11 @@ describe("reading /proc", () => {
       };
       return new Map(paths.filter((p) => env[p.replaceAll("\\", "/")] !== undefined).map((p) => [p, env[p.replaceAll("\\", "/")]]));
     };
-    const procs = procSource(root, readAs).list();
+    const source = procSource(root, readAs);
+    // Before a reading as their users, their tags are not known.
+    expect(source.list().find((p) => p.pid === 300)?.tag).toBeUndefined();
+    await source.refresh!();
+    const procs = source.list();
     expect(procs.map((p) => [p.pid, p.tag])).toEqual([
       [300, "0:run-a:e2e-2"],
       [301, undefined],
@@ -249,20 +253,23 @@ describe("reading /proc", () => {
       [1500, ["300", "301"]],
       [1501, ["302"]],
     ]);
+    // A tag is read once (it never changes); 301, which the reader could not read, is asked for again.
+    await source.refresh!();
+    expect(calls.slice(2).map(([uid, paths]) => [uid, paths.map((p) => path.basename(path.dirname(p)))])).toEqual([[1500, ["301"]]]);
     // Without readAs the tag stays unknown (the bug).
     expect(procSource(root).list().find((p) => p.pid === 300)?.tag).toBeUndefined();
   });
 
-  it.skipIf(process.platform === "win32")("finds the holder of a port among another user's processes through readAs", () => {
+  it.skipIf(process.platform === "win32")("finds the holder of a port among another user's processes through readAs", async () => {
     const { root, add } = fakeProc();
     add(400, { comm: "next-server", state: "S", uid: 1500, environ: [], cmdline: ["next-server"] });
     mkdirSync(path.join(root, "net"));
     const header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
     writeFileSync(path.join(root, "net", "tcp6"), header + "   0: 00000000000000000000000000000000:7532 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1500        0 1272506 1\n");
     // No fd directory the bot can read.
-    const readAs: ReadAs = (uid, paths) => new Map(uid === 1500 ? paths.map((p) => [p, ["/dev/null", "socket:[1272506]"]]) : []);
-    expect(procSource(root, readAs).listeners(30002)).toEqual([400]);
-    expect(procSource(root).listeners(30002)).toEqual([]);
+    const readAs: ReadAs = async (uid, paths) => new Map(uid === 1500 ? paths.map((p) => [p, ["/dev/null", "socket:[1272506]"]]) : []);
+    expect(await procSource(root, readAs).listeners(30002)).toEqual([400]);
+    expect(await procSource(root).listeners(30002)).toEqual([]);
   });
 
   it("parses the reader's output as data: only the paths asked for, only the right shapes", () => {
@@ -276,26 +283,85 @@ describe("reading /proc", () => {
     expect(parseRead("[]", asked).size).toBe(0);
   });
 
-  it("reads as a user only one of the users it was given, never root", () => {
+  it("reads as a user only one of the users it was given, never root", async () => {
     const readAs = readAsUsers([{ uid: 1500, gid: 1500 }]);
-    expect(readAs(0, ["/proc/1/environ"]).size).toBe(0);
-    expect(readAs(1501, ["/proc/1/environ"]).size).toBe(0);
+    expect((await readAs(0, ["/proc/1/environ"])).size).toBe(0);
+    expect((await readAs(1501, ["/proc/1/environ"])).size).toBe(0);
+  });
+
+  it("a reader that fails is not taken for \"no processes\": stopping by tag throws, after one more try", async () => {
+    const { root, add } = fakeProc();
+    add(500, { comm: "server", state: "S", uid: 1500, environ: [], cmdline: ["server"] });
+    add(501, { comm: "known", state: "S", uid: 1500, environ: ["REVIEWBOT_PROCESS=0:run:e2e"], cmdline: ["known"] });
+    rmSync(path.join(root, "500", "environ"));
+    let tries = 0;
+    const readAs: ReadAs = async () => {
+      tries++;
+      throw new Error("reader killed");
+    };
+    const signalled: number[] = [];
+    const reaper = createReaper({ source: procSource(root, readAs), uids: [1500], kill: (pid) => void signalled.push(pid), graceMs: 10 });
+    await expect(reaper.stopTagged("0:run:")).rejects.toThrow(/reader killed/);
+    expect(tries).toBe(2);
+    // What was known still went.
+    expect(signalled).toContain(501);
+    // The sampler never waits for it and never throws.
+    expect(() => reaper.sampleByTag!("0:run:")).not.toThrow();
   });
 
   // The incident: a stage's command starts a server in a session of its own (as Playwright's
   // webServer does); the kill of the stage's process group misses it, the tag does not.
   it.skipIf(process.platform !== "linux")("a server started with setsid outlives the process group kill; the reaper stops it by its tag", async () => {
-    const tag = processTag(0, `test-${process.pid}-${Date.now()}`, "e2e-1");
-    const result = await run("sh", ["-c", "setsid sleep 300 > /dev/null 2>&1 < /dev/null & sleep 30"], {
-      env: { PATH: process.env.PATH, REVIEWBOT_PROCESS: tag },
-      timeoutMs: 300,
+    const runId = `test-${process.pid}-${Date.now()}`;
+    const tag = processTag(0, runId, "e2e-1");
+    // Another stage's server, of the same run: its tag starts with this one's and must stay.
+    const other = processTag(0, runId, "e2e-10");
+    const abort = new AbortController();
+    let sh = 0;
+    let out = "";
+    const script = 'REVIEWBOT_PROCESS="$OTHER" setsid sleep 301 > /dev/null 2>&1 < /dev/null & echo $!; setsid sleep 300 > /dev/null 2>&1 < /dev/null & echo $!; sleep 30';
+    const running = run("sh", ["-c", script], {
+      env: { PATH: process.env.PATH, REVIEWBOT_PROCESS: tag, OTHER: other },
+      signal: abort.signal,
+      onSpawn: (pid) => (sh = pid),
+      onOutput: (text) => (out += text),
     });
-    expect(result.timedOut).toBe(true);
-    const reaper = systemReaper([process.getuid!()]);
-    const left = procSource().list().filter((p) => p.tag === tag);
-    expect(left.map((p) => p.command)).toEqual(["sleep 300"]);
-    const stopped = await reaper.stopTagged(tag);
-    expect(stopped.map((p) => p.pid)).toEqual(left.map((p) => p.pid));
-    expect(procSource().list().filter((p) => p.tag === tag)).toEqual([]);
+    // The group is killed once both servers run in sessions of their own (setsid has exec'd sleep),
+    // however slow the machine: a fixed timeout could come first and kill them with the group.
+    const command = (pid: number) => {
+      try {
+        return readFileSync(`/proc/${pid}/cmdline`, "utf8");
+      } catch {
+        return "";
+      }
+    };
+    let pids: number[] = [];
+    while (!(pids.length === 2 && command(pids[0]) === "sleep\u0000301\u0000" && command(pids[1]) === "sleep\u0000300\u0000")) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      pids = out.split("\n").filter(Boolean).map(Number);
+    }
+    const [decoy, server] = pids;
+    // The reaper reads a /proc of the test's own processes (links into the real one): a scan of the
+    // whole machine's takes seconds on a busy machine running many other processes.
+    const view = mkdtempSync(path.join(os.tmpdir(), "reviewbot-proc-"));
+    try {
+      abort.abort();
+      expect((await running).aborted).toBe(true);
+      for (const pid of [process.pid, sh, decoy, server]) symlinkSync(`/proc/${pid}`, path.join(view, String(pid)));
+      // The shell is gone with its group; what the reaper finds with the tag is the server alone.
+      const stopped = await systemReaper([process.getuid!()], view).stopTagged(tag);
+      expect(stopped.map((p) => [p.pid, p.command])).toEqual([[server, "sleep 300"]]);
+      expect(procSource().alive(server)).toBeNull();
+      expect(procSource().alive(decoy)).not.toBeNull();
+    } finally {
+      for (const pid of pids) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already gone.
+        }
+      }
+      rmSync(view, { recursive: true, force: true });
+    }
   });
 });

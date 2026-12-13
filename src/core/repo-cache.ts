@@ -1,8 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { chownSync, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmdirSync } from "node:fs";
+import { chmodSync, chownSync, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import { paths, repoFolder, type Env } from "../env.js";
-import { serialized } from "../util.js";
+import { log, serialized } from "../util.js";
 import { run } from "./run.js";
 
 /**
@@ -63,23 +63,47 @@ export function pruneRepoCache(env: Env, repo: string, maxMb: number, idle: () =
     renameSync(dir, trash);
     ensureRepoCache(env, repo);
     await removeTrash(env);
-    return { sizeMb, removed: true };
+    // Not deleted while any of it is left (it is tried again at the next cleanup and start).
+    return { sizeMb, removed: !existsSync(trash) };
   });
 }
 
-/** Deletes the cache folders moved away (also ones a restart interrupted), as the runner. */
+/**
+ * Deletes the cache folders moved away (also ones a restart interrupted), as the runner. Folders
+ * without write permission (Go's module cache makes its folders read-only) get it back first:
+ * nobody, not even their owner, can delete what is in them otherwise.
+ */
 export async function removeTrash(env: Env): Promise<void> {
   const root = paths(env).repoCaches;
   if (!existsSync(root)) return;
   for (const entry of readdirSync(root)) {
     if (!entry.startsWith(TRASH)) continue;
     const dir = path.join(root, entry);
-    // The runner empties it; the folder itself is in root's parent, so the bot removes it, once empty.
-    await asRunner(env, "rm", ["-rf", "--", dir]);
+    if (env.dropPrivileges) {
+      // The runner empties it; the folder itself is in root's parent, so the bot removes it, once empty.
+      await asRunner(env, "chmod", ["-R", "u+rwX", "--", dir]);
+      await asRunner(env, "rm", ["-rf", "--", dir]);
+    } else {
+      // This user's own files (local development): no other user to run as, and no `rm` on Windows.
+      try {
+        makeWritable(dir);
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // Reported below.
+      }
+    }
     try {
       rmdirSync(dir);
     } catch {
-      // Not empty (still written to) or gone: the next cleanup tries again.
+      // Not empty (still written to, or what the runner could not delete) or gone.
     }
+    if (existsSync(dir)) log(`could not delete the old cache folder ${dir}: it is tried again at the next cleanup`);
   }
+}
+
+/** Gives the owner write permission on every folder under `dir` (links are not followed). */
+function makeWritable(dir: string): void {
+  if (!lstatSync(dir).isDirectory()) return;
+  chmodSync(dir, 0o700);
+  for (const entry of readdirSync(dir, { withFileTypes: true })) if (entry.isDirectory()) makeWritable(path.join(dir, entry.name));
 }

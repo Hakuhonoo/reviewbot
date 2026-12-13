@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { repoSchema, settingsSchema, type CommandStage, type RepoConfig } from "../src/config/schema.js";
-import { executeJob, type ExecutorDeps } from "../src/core/executor.js";
+import { executeJob, portPool, type ExecutorDeps } from "../src/core/executor.js";
 import { ReviewSlots } from "../src/core/review-slots.js";
 import type { RunResult } from "../src/core/run.js";
 import { RunStore } from "../src/core/runs.js";
@@ -534,6 +534,7 @@ describe("a stage split into shards", () => {
     expect(run2.status).toBe("merged");
     const fell = run2.stages[0].shards!.find((s) => s.where);
     expect(fell?.where?.fellBack).toMatch(/went away/);
+    expect(fell!.where!.droppedAt!).toBeGreaterThanOrEqual(fell!.where!.sentAt!);
     expect(fell?.state).toBe("success");
   });
 });
@@ -887,5 +888,147 @@ describe("review findings on shards, third pass", () => {
     expect(s.fileTimes(key, ["__proto__", "a"]).map((f) => f.ms)).toEqual([5, 1]);
     expect(s.place(key, "__proto__").setupMs).toBe(9);
     expect(({} as Record<string, unknown>).setupMs).toBeUndefined();
+  });
+});
+
+describe("the ports of the shards here", () => {
+  it("two split stages of one group: no two shards running here at the same time share a REVIEWBOT_SHARD_PORT", async () => {
+    const t = setup({ list: "a.spec.ts\nb.spec.ts\nc.spec.ts\n", shard: async () => ({ state: "success", description: "ok" }), maxParallelStages: 6 });
+    const stage = (id: string) => ({
+      id,
+      kind: "command",
+      group: 1,
+      runOn: "anywhere",
+      steps: [{ name: "Tests", run: 'npx vitest $(cat "$REVIEWBOT_SHARD_FILES")', env: { PORT: "${REVIEWBOT_SHARD_PORT}" } }],
+      split: { maxShards: 3, list: `ls ${id}`, report: `test-results/${id}-{shard}.xml` },
+    });
+    const holding = new Set<string>();
+    const clashes: string[] = [];
+    const ports: string[] = [];
+    t.deps.stageRunner = async (ctx) => {
+      const step = (ctx.stage as CommandStage).steps[0];
+      const port = commandEnv(ctx, t.tree, step).PORT!;
+      ports.push(port);
+      if (holding.has(port)) clashes.push(port);
+      holding.add(port);
+      await sleep(40);
+      holding.delete(port);
+      const files = readFileSync(path.join(t.tree, step.env.REVIEWBOT_SHARD_FILES), "utf8").trim().split("\n");
+      const report = path.join(t.tree, step.env.REVIEWBOT_SHARD_REPORT);
+      mkdirSync(path.dirname(report), { recursive: true });
+      writeFileSync(report, files.map((f) => `<testsuite name="${f}" time="1"></testsuite>`).join("\n"));
+      return { state: "success", description: "ok" };
+    };
+    const repo = repoSchema.parse({ repo: "acme/app", stages: [stage("api"), stage("e2e")] });
+    const run = await executeJob(t.deps, repo, t.settings, t.job, new AbortController().signal);
+    expect(run.status).toBe("merged");
+    expect(run.stages.every((s) => (s.shards?.length ?? 0) > 1)).toBe(true);
+    expect(clashes).toEqual([]);
+    // Ports of the slot, numbered 1…9 (never the slot's first port, REVIEWBOT_PORT).
+    for (const p of ports) expect(Number(p)).toBeGreaterThan(slotPort(0));
+  });
+
+  it("the pool hands out each number once; the next waits for one given back, and a cancelled wait takes none", async () => {
+    const pool = portPool(2);
+    const never = new AbortController().signal;
+    expect([await pool.acquire(never), await pool.acquire(never)]).toEqual([1, 2]);
+    const third = pool.acquire(never);
+    const stop = new AbortController();
+    const cancelled = pool.acquire(stop.signal);
+    stop.abort("superseded");
+    await expect(cancelled).rejects.toBe("superseded");
+    pool.release(2);
+    expect(await third).toBe(2);
+    pool.release(1);
+    expect(await pool.acquire(never)).toBe(1);
+  });
+
+  it("a stage stopped while it posts \"Listing the test files\" does not leave its list command running", async () => {
+    const abort = new AbortController();
+    let listSignal: AbortSignal | undefined;
+    const t = setup({
+      list: "",
+      shard: async () => ({ state: "success", description: "ok" }),
+      listRunner: async (_cmd, _args, options) => {
+        listSignal = options?.signal;
+        await sleep(20);
+        return { code: 130, stdout: "", stderr: "", timedOut: false, aborted: !!options?.signal?.aborted };
+      },
+    });
+    t.deps.github!.setStatus = async (_repo, _sha, _context, _state, description) => {
+      if (description === "Listing the test files") abort.abort("superseded");
+    };
+    const run = await executeJob(t.deps, splitRepo(), t.settings, t.job, abort.signal);
+    expect(run.status).toBe("superseded");
+    // Either it never started, or it was stopped.
+    if (listSignal) expect(listSignal.aborted).toBe(true);
+  });
+});
+
+describe("shard reports written by pull request code", () => {
+  it("reads a report of unclosed tags in linear time", () => {
+    const xml = "<testsuite ".repeat(150_000);
+    const started = Date.now();
+    expect(parseJUnit(xml).size).toBe(0);
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  it("counts a time that is not finite or above a day as none", () => {
+    const times = parseJUnit('<testsuite name="a.ts" time="1e300"><testsuite name="b.ts" time="1e306"><testsuite name="c.ts" time="2.5">');
+    expect(Object.fromEntries(times)).toEqual({ "a.ts": 0, "b.ts": 0, "c.ts": 2500 });
+  });
+
+  it("matches very long report names without keeping their suffixes", () => {
+    const long = `${"a/".repeat(50_000)}tests/x.spec.ts`;
+    const before = process.memoryUsage().heapUsed;
+    const times = reportTimes(["tests/x.spec.ts", "y.spec.ts"], new Map([[long, 5], ["/abs/y.spec.ts", 7]]));
+    expect(process.memoryUsage().heapUsed - before).toBeLessThan(64 * 1024 * 1024);
+    expect(Object.fromEntries(times)).toEqual({ "tests/x.spec.ts": 5, "y.spec.ts": 7 });
+  });
+
+  it("spreads files whose time is 0 over the shards", () => {
+    const zeros = Array.from({ length: 9 }, (_, i) => ({ path: `z${i}`, ms: 0 }));
+    expect(assignFiles(zeros, [0.34, 0.33, 0.33]).map((d) => d.files.length)).toEqual([3, 3, 3]);
+  });
+
+  it("learns no times from a report that adds up to more than its tests could take, and heals a poisoned file", () => {
+    const stats = new ShardStats();
+    stats.record("k", "here", { setupMs: null, sendMs: null, fileMs: new Map([["a.ts", 5000]]), testsMs: 6000, cpus: 1 });
+    stats.record("k", "here", { setupMs: null, sendMs: null, fileMs: new Map([["a.ts", 1e9], ["b.ts", 10]]), testsMs: 6000, cpus: 2 });
+    stats.record("k", "here", { setupMs: null, sendMs: null, fileMs: new Map([["b.ts", 60_000]]), testsMs: 6000, cpus: 1, cores: 4 });
+    // A runner with more workers than its share: the computer's cores count.
+    stats.record("k", "here", { setupMs: null, sendMs: null, fileMs: new Map([["e.ts", 20_000], ["f.ts", 20_000]]), testsMs: 6000, cpus: 1, cores: 4 });
+    expect(stats.fileTimes("k", ["e.ts", "f.ts"]).map((t) => t.ms)).toEqual([20_000, 20_000]);
+    stats.record("k", "here", { setupMs: null, sendMs: null, fileMs: new Map([["c.ts", 1e303]]), testsMs: null });
+    expect(stats.fileTimes("k", ["a.ts", "b.ts", "c.ts"]).map((t) => t.ms)).toEqual([5000, null, null]);
+    stats.record("k", "here", { setupMs: null, sendMs: null, fileMs: new Map([["d.ts", 0]]), testsMs: 100 });
+    expect(stats.fileTimes("k", ["d.ts"])[0].ms).toBe(1);
+
+    const dir = mkdtempSync(path.join(os.tmpdir(), "reviewbot-shard-stats-"));
+    const file = path.join(dir, "shard-stats.json");
+    writeFileSync(file, JSON.stringify({ k: { quiet: true, files: { "a.ts": 5e302, "b.ts": 40 }, hereMs: {}, seen: {}, places: {} } }));
+    const loaded = new ShardStats();
+    loaded.load(file);
+    expect(loaded.fileTimes("k", ["a.ts", "b.ts"]).map((t) => t.ms)).toEqual([null, 40]);
+  });
+
+  it("writes the learned times only when a list changes them, and forgets removed stages and helpers", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "reviewbot-shard-stats-"));
+    const file = path.join(dir, "shard-stats.json");
+    const stats = new ShardStats();
+    stats.load(file);
+    stats.record("acme/app/e2e", "helper:h1", { setupMs: 10, sendMs: null, fileMs: new Map([["a.ts", 100]]) });
+    stats.record("acme/other/e2e", "here", { setupMs: 10, sendMs: null, fileMs: new Map([["a.ts", 100]]) });
+    const written = readFileSync(file, "utf8");
+    writeFileSync(file, "untouched");
+    stats.listed("acme/app/e2e", ["a.ts"]);
+    expect(readFileSync(file, "utf8")).toBe("untouched");
+    stats.listed("acme/app/e2e", ["a.ts"], Date.now() + 2 * 24 * 3600_000);
+    expect(readFileSync(file, "utf8")).not.toBe("untouched");
+    expect(written).toContain("helper:h1");
+    stats.forgetPlace("helper:h1");
+    expect(readFileSync(file, "utf8")).not.toContain("helper:h1");
+    stats.forgetStages((key) => key.startsWith("acme/other/"));
+    expect(Object.keys(JSON.parse(readFileSync(file, "utf8")))).toEqual(["acme/app/e2e"]);
   });
 });

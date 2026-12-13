@@ -30,7 +30,7 @@ export class ConfigStore extends EventEmitter {
     const raw = readJson<unknown>(file);
     const old = raw ? withSerialRuns(raw) : null;
     this.config = parseConfig(old ?? raw ?? {});
-    if (!raw || old) this.save();
+    if (!raw || old) this.save(this.config);
   }
 
   get(): Config {
@@ -46,21 +46,24 @@ export class ConfigStore extends EventEmitter {
   update(change: (draft: Config) => void): Config {
     const draft = structuredClone(this.config);
     change(draft);
-    this.config = parseConfig(draft);
-    this.save();
+    // Valid and on the disk before it takes effect: a failed write changes nothing.
+    const next = parseConfig(draft);
+    this.save(next);
+    this.config = next;
     this.emit("change", this.get());
     return this.get();
   }
 
   /** Replaces the whole configuration (validated). */
   replace(raw: unknown): Config {
-    this.config = parseConfig(raw);
-    this.save();
+    const next = parseConfig(raw);
+    this.save(next);
+    this.config = next;
     this.emit("change", this.get());
     return this.get();
   }
 
-  private save() {
-    writeFileAtomic(this.file, `${JSON.stringify(this.config, null, 2)}\n`);
+  private save(config: Config) {
+    writeFileAtomic(this.file, `${JSON.stringify(config, null, 2)}\n`);
   }
 }

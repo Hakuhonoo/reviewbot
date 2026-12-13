@@ -18,6 +18,8 @@ export type { UpdaterAction } from "./protocol.js";
 /** The updater writes its status every few seconds; after this long it counts as not reporting. */
 export const STALE_MS = 60_000;
 const POLL_MS = 3_000;
+/** A status that only says "still here" reaches the open pages this often (their "last report" counts on by itself). */
+export const BEAT_EVENT_MS = 30_000;
 
 export type UpdaterRequest = { id: string; action: UpdaterAction; at: string };
 
@@ -38,6 +40,8 @@ export class Updater extends EventEmitter {
   private pending: UpdaterRequest | null = null;
   private snapshot = "";
   private timer: NodeJS.Timeout | null = null;
+  /** The log as last parsed, read again only when the file changed. */
+  private logCache: { key: string; entries: UpdaterLogEntry[] } = { key: "", entries: [] };
 
   constructor(
     private readonly dir: string,
@@ -79,10 +83,23 @@ export class Updater extends EventEmitter {
       mounted,
       connection: !status || Number.isNaN(beat) ? "never" : this.now() - beat <= STALE_MS ? "online" : "stale",
       status,
-      log: mounted ? parseLog(readTail(path.join(this.dir, FILES.log))) : [],
+      log: mounted ? this.readLog() : [],
       pending: this.pending,
       settings: this.config.get().settings.updates,
     };
+  }
+
+  private readLog(): UpdaterLogEntry[] {
+    const file = path.join(this.dir, FILES.log);
+    let key: string;
+    try {
+      const stat = statSync(file);
+      key = `${stat.mtimeMs} ${stat.size}`;
+    } catch {
+      return [];
+    }
+    if (key !== this.logCache.key) this.logCache = { key, entries: parseLog(readTail(file)) };
+    return this.logCache.entries;
   }
 
   /** Asks the updater to check now, or to switch to a newer image now (ignoring the window and the off switch). */
@@ -90,7 +107,7 @@ export class Updater extends EventEmitter {
     if (action !== "check" && action !== "update") throw new Error('action must be "check" or "update"');
     if (!this.mounted()) throw new Error("The updater volume is not mounted: update deploy/docker-compose.yml on the server (see README, Updates)");
     const request = { id: randomBytes(6).toString("hex"), action, at: new Date(this.now()).toISOString() };
-    writeFileAtomic(path.join(this.dir, FILES.request), requestFile(request.id, request.action), 0o600);
+    writeFileAtomic(path.join(this.dir, FILES.request), requestFile(request.id, request.action, this.now()), 0o600);
     this.pending = request;
     this.changed();
     return this.state();
@@ -114,7 +131,10 @@ export class Updater extends EventEmitter {
       log(`could not read the updater status: ${errorMessage(error)}`);
       return;
     }
-    const key = JSON.stringify([state.mounted, state.connection, state.status, state.log[0], state.pending]);
+    // The heartbeat (updatedAt, every tick of the updater) changes the key only every BEAT_EVENT_MS:
+    // the full state goes out when something else changed.
+    const beat = state.status ? Math.floor(Date.parse(state.status.updatedAt) / BEAT_EVENT_MS) : null;
+    const key = JSON.stringify([state.mounted, state.connection, { ...state.status, updatedAt: beat }, state.log[0], state.pending]);
     if (key === this.snapshot) return;
     this.snapshot = key;
     this.emit("change", state);

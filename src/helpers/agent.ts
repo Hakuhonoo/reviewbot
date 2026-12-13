@@ -11,6 +11,7 @@ import { DatabaseServers, loadDatabasePassword } from "../core/databases.js";
 import { noReaper, readAsUsers, systemReaper, type ProcessReaper } from "../core/processes.js";
 import { paths, type Env } from "../env.js";
 import { helperCapacity } from "./store.js";
+import { HelperJournal, type HelperActivity } from "./journal.js";
 import { HelperWorker } from "./worker.js";
 import { updatesSchema } from "../config/schema.js";
 import { FILES, parseSettings, parseStatus, readTail, requestFile, settingsFile } from "../updater/protocol.js";
@@ -84,6 +85,11 @@ export const pinnedPost: Post = (identity, route, body, token, timeoutMs = 15_00
             // Not JSON: the status says enough.
           }
           resolve({ status: res.statusCode ?? 0, body: parsed });
+        });
+        // The connection closed after the headers but before the whole answer: never wait for it forever.
+        res.on("error", reject);
+        res.on("close", () => {
+          if (!res.complete) reject(new Error("the answer was cut short"));
         });
       }
     );
@@ -353,6 +359,8 @@ export type HelperRuntime = {
   agent: HelperAgent;
   worker: HelperWorker;
   status(): HelperRuntimeStatus;
+  /** Its last days: the stages it ran and when it was in touch with the main ReviewBot. */
+  activity(): HelperActivity;
   /** Stops reporting and asking for work, and writing files (before helper mode is left). */
   stop(): void;
 };
@@ -364,6 +372,7 @@ export type HelperRuntime = {
 export function startHelperRuntime(env: Env, config: HelperConfig, deps: { databases: DatabaseServers; processes: ProcessReaper; config?: ConfigStore }): HelperRuntime {
   const p = paths(env);
   const agent = new HelperAgent({ config, stateFile: p.helperState, updaterDir: env.updaterDir });
+  const journal = new HelperJournal(p.helperJournal);
   // The resources set in the main ReviewBot's admin UI: the container's cores and memory go to the
   // updater (less memory once no stage runs, and no stage is taken until it has it), the database
   // server's memory to this ReviewBot's settings.
@@ -376,6 +385,7 @@ export function startHelperRuntime(env: Env, config: HelperConfig, deps: { datab
     post: pinnedPost,
     databases: deps.databases,
     processes: deps.processes,
+    journal,
   });
   agent.busy = () => worker.running.size > 0;
   // The test database memory it had before the main ReviewBot first set one (as installed, or as
@@ -438,6 +448,7 @@ export function startHelperRuntime(env: Env, config: HelperConfig, deps: { datab
         }
         agent.lastError = "";
         agent.refused = false;
+        journal.reported();
       } catch (error) {
         agent.refused = error instanceof PairingRefused;
         say(errorMessage(error));
@@ -452,8 +463,10 @@ export function startHelperRuntime(env: Env, config: HelperConfig, deps: { datab
     worker,
     stop: () => {
       agent.stopped = true;
+      journal.stop();
       clearInterval(resourcesTimer);
     },
+    activity: () => ({ now: Date.now(), capacity: helperCapacity(machineInfo(""), agent.resources), ...journal.snapshot() }),
     status: () => ({
       server: config.server,
       paired: !!agent.identity,

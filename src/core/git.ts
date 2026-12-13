@@ -1,4 +1,4 @@
-import { chownSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chownSync, existsSync, lchownSync, lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { paths, repoFolder, type Env } from "../env.js";
 import { serialized } from "../util.js";
@@ -14,10 +14,29 @@ export function repoDir(env: Env, repo: string): string {
   return repoFolder(paths(env).repos, repo);
 }
 
-function chownRecursive(target: string, uid: number, gid: number) {
-  chownSync(target, uid, gid);
-  if (!statSync(target).isDirectory()) return;
-  for (const entry of readdirSync(target)) chownRecursive(path.join(target, entry), uid, gid);
+/** The file system calls chownTree makes (tests pass their own). */
+export type ChownFs = { lstatSync: (p: string) => { isDirectory(): boolean }; lchownSync: (p: string, uid: number, gid: number) => void; readdirSync: (p: string) => string[] };
+
+/**
+ * Gives a tree of the pull request to the runner. The tree is untrusted: a link in it (to /data, to
+ * /, dangling) is given away itself, never what it points to, and never walked into. Only real
+ * directories are descended.
+ */
+export function chownTree(target: string, uid: number, gid: number, fs: ChownFs = { lstatSync, lchownSync, readdirSync: (p) => readdirSync(p) }): void {
+  const info = fs.lstatSync(target);
+  fs.lchownSync(target, uid, gid);
+  if (!info.isDirectory()) return;
+  for (const entry of fs.readdirSync(target)) chownTree(path.join(target, entry), uid, gid, fs);
+}
+
+/**
+ * `git update-index --refresh` of a worktree the runner owns, run by the bot (root). git is told
+ * where the repository is (GIT_DIR, the worktree's own folder in the clone, root's) instead of
+ * finding it through the tree: a `.git` the pull request's code put in the tree (with its own
+ * config: an fsmonitor or diff command, another HEAD) is never read.
+ */
+export function refreshWorktreeIndex(gitDir: string, tree: string) {
+  return run("git", ["-c", "core.fsmonitor=false", "update-index", "-q", "--refresh"], { cwd: tree, env: { ...process.env, GIT_DIR: gitDir, GIT_WORK_TREE: tree } });
 }
 
 /**
@@ -77,6 +96,25 @@ export async function prefetchDiff(dir: string, baseSha: string, mergeSha: strin
   await runOk("git", ["-c", "diff.renames=true", "diff", "--stat", "--no-ext-diff", "--no-textconv", baseSha, mergeSha], { cwd: dir });
 }
 
+/** A file of a commit: its text, or why there is none (`other`: a link, a folder, a submodule). */
+export type CommitFile = { kind: "file"; text: string } | { kind: "missing" } | { kind: "other" } | { kind: "too-large"; size: number };
+
+/**
+ * One file of a commit, read from the clone's objects, never from a worktree (which the pull
+ * request's code can rewrite while the review runs). Only a regular file counts, never a link; one
+ * larger than `limit` bytes is not read at all.
+ */
+export async function readCommitFile(dir: string, sha: string, file: string, limit: number): Promise<CommitFile> {
+  const entry = await runOk("git", ["--literal-pathspecs", "ls-tree", "-z", sha, "--", file], { cwd: dir });
+  const match = /^(\d+) (\w+) ([0-9a-f]+)\t/.exec(entry);
+  if (!match) return { kind: "missing" };
+  const [, mode, type, oid] = match;
+  if (type !== "blob" || (mode !== "100644" && mode !== "100755")) return { kind: "other" };
+  const size = Number((await runOk("git", ["cat-file", "-s", oid], { cwd: dir })).trim());
+  if (!(size <= limit)) return { kind: "too-large", size };
+  return { kind: "file", text: await runOk("git", ["cat-file", "blob", oid], { cwd: dir, keepAll: true }) };
+}
+
 /** Next to a worktree: the files its test merge changes against the base (`REVIEWBOT_CHANGED_FILES`). */
 export const changedFilesPath = (tree: string) => `${tree}.changed-files`;
 
@@ -86,7 +124,9 @@ export const changedFilesPath = (tree: string) => `${tree}.changed-files`;
  * (`--no-renames`), so a test-selection script also sees what was removed. Only trees are read.
  */
 export async function changedFiles(dir: string, mergeSha: string): Promise<string[]> {
-  const out = await runOk("git", ["diff", "--name-only", "--no-renames", "-z", `${mergeSha}^1`, mergeSha], { cwd: dir });
+  // keepAll: the list of a large change is longer than run's usual 200 KB of output, and a cut list
+  // would leave files out of a test-selection script's view without any error.
+  const out = await runOk("git", ["diff", "--name-only", "--no-renames", "-z", `${mergeSha}^1`, mergeSha], { cwd: dir, keepAll: true });
   return out.split("\0").filter(Boolean);
 }
 
@@ -111,20 +151,23 @@ export async function mergeOnBase(dir: string, base: string, head: string, messa
 export async function addWorktree(env: Env, repo: string, name: string, mergeSha: string): Promise<string> {
   const dir = repoDir(env, repo);
   const tree = path.join(paths(env).worktrees, name);
+  let gitDir = "";
   await withRepoLock(dir, async () => {
     await removeIn(dir, tree);
     await runOk("git", ["worktree", "prune"], { cwd: dir });
     mkdirSync(paths(env).worktrees, { recursive: true });
     await runOk("git", ["worktree", "add", "--detach", tree, mergeSha], { cwd: dir });
+    // Read now, while the tree is still the bot's: later the runner can replace its `.git`.
+    gitDir = (await runOk("git", ["rev-parse", "--absolute-git-dir"], { cwd: tree })).trim();
     // Readable by the runner, written by the bot: the step cannot change what the next stage reads.
     const files = await changedFiles(dir, mergeSha);
     writeFileSync(changedFilesPath(tree), files.map((f) => `${f}\n`).join(""), { mode: 0o644 });
   });
   if (env.dropPrivileges) {
-    chownRecursive(tree, env.runnerUid, env.runnerGid);
+    chownTree(tree, env.runnerUid, env.runnerGid);
     // The index (in the clone, root's) recorded the files' owner and ctime, which the chown changed:
     // refreshed now, the runner's `git status` and `git diff` do not read every file again.
-    await run("git", ["update-index", "-q", "--refresh"], { cwd: tree });
+    await refreshWorktreeIndex(gitDir, tree);
     for (const d of [paths(env).npmCache, env.runnerHome]) {
       mkdirSync(d, { recursive: true });
       chownSync(d, env.runnerUid, env.runnerGid);

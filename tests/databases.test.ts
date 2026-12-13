@@ -164,7 +164,7 @@ describe("database security", () => {
 
 describe("database servers (bot side)", () => {
   const PW = "b".repeat(48);
-  function setup(opts: { idleMinutes?: number; external?: string; status?: string | null } = {}) {
+  function setup(opts: { idleMinutes?: number; external?: string; status?: string | null; failDropOf?: string; holdDropOf?: { name: string; until: Promise<void>; held: () => void } } = {}) {
     const dir = mkdtempSync(path.join(os.tmpdir(), "rb-db-"));
     writeFileSync(path.join(dir, "config.json"), JSON.stringify({ settings: { databases: { postgresql: { idleMinutes: opts.idleMinutes ?? 30, memoryMb: 1024 } } } }));
     const config = new ConfigStore(path.join(dir, "config.json"));
@@ -185,6 +185,11 @@ describe("database servers (bot side)", () => {
         admins.push(admin);
         if (statements.startsWith("select 1") && failSelect-- > 0) throw new Error("not yet");
         if (statements.includes("CREATE DATABASE") && failCreate-- > 0) throw new Error("connection refused");
+        if (opts.failDropOf && statements === dropSql(opts.failDropOf)) throw new Error("role cannot be dropped");
+        if (opts.holdDropOf && statements === dropSql(opts.holdDropOf.name)) {
+          opts.holdDropOf.held();
+          await opts.holdDropOf.until;
+        }
         for (const line of statements.split("\n").filter(Boolean)) sql.push(`${new URL(admin.url).hostname} ${line.replace(/PASSWORD '[a-f0-9]+'/, "PASSWORD '…'")}`);
         return statements.startsWith("SELECT datname") ? "rb_acme_app_pr1_main\nrb_acme_app_pr2_e2e_main\npostgres\nrb_acme_app_pr1_main\n" : "";
       },
@@ -311,6 +316,29 @@ describe("database servers (bot side)", () => {
     expect(t.wanted().wanted).toBe(false);
   });
 
+  it("a server running with other memory than set is let go once no run uses it, so the next run gets the new memory", async () => {
+    const t = setup();
+    t.report("running", { memoryMb: 512 });
+    await t.servers.create("postgresql", "rb_x_pr1_main", signal, () => undefined);
+    t.servers.writeWanted();
+    // A run uses it: it stays.
+    expect(t.wanted().wanted).toBe(true);
+    await t.servers.drop("postgresql", "rb_x_pr1_main");
+    t.servers.writeWanted();
+    expect(t.wanted().wanted).toBe(false);
+    // Gone: wanted again (within its idle time), now made with the memory set.
+    t.report("absent");
+    t.servers.writeWanted();
+    expect(t.wanted()).toMatchObject({ wanted: true, memoryMb: 1024 });
+    // Running with the memory set (or from an updater that does not report it): left alone.
+    t.report("running", { memoryMb: 1024 });
+    t.servers.writeWanted();
+    expect(t.wanted().wanted).toBe(true);
+    t.report("running");
+    t.servers.writeWanted();
+    expect(t.wanted().wanted).toBe(true);
+  });
+
   it("at start drops the rb_ databases and roles runs left behind, and nothing else", async () => {
     const t = setup();
     await t.servers.dropLeftovers();
@@ -319,6 +347,60 @@ describe("database servers (bot side)", () => {
     const stopped = setup({ status: "absent" });
     await stopped.servers.dropLeftovers();
     expect(stopped.sql).toEqual([]);
+  });
+
+  it("at start a leftover that cannot be dropped does not keep the others", async () => {
+    const t = setup({ failDropOf: "rb_acme_app_pr1_main" });
+    await t.servers.dropLeftovers();
+    expect(t.sql.slice(1)).toEqual(dropped("rb_acme_app_pr2_e2e_main"));
+  });
+
+  it("a run that starts while the leftovers are dropped makes its database after them, and keeps it", async () => {
+    // The leftover rb_acme_app_pr2_e2e_main is being dropped when the run of #2 starts again.
+    const name = "rb_acme_app_pr2_e2e_main";
+    let release = () => undefined as void;
+    let held = () => undefined as void;
+    const isHeld = new Promise<void>((resolve) => (held = resolve));
+    const t = setup({ holdDropOf: { name, until: new Promise<void>((resolve) => (release = resolve)), held } });
+    t.servers.start();
+    await isHeld;
+    const creating = t.servers.create("postgresql", name, signal, () => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release();
+    await creating;
+    t.servers.stop();
+    const last = t.sql.filter((line) => line.includes(name)).at(-1);
+    expect(last).toBe(`reviewbot-postgresql REVOKE ALL ON DATABASE ${name} FROM PUBLIC;`);
+  });
+
+  it("a cancelled run does not wait for a drop of leftovers that hangs", async () => {
+    let held = () => undefined as void;
+    const isHeld = new Promise<void>((resolve) => (held = resolve));
+    const t = setup({ holdDropOf: { name: "rb_acme_app_pr1_main", until: new Promise<void>(() => undefined), held } });
+    t.servers.start();
+    await isHeld;
+    const cancel = new AbortController();
+    const creating = t.servers.create("postgresql", "rb_acme_app_pr9_main", cancel.signal, () => undefined);
+    cancel.abort(new Error("cancelled"));
+    await expect(creating).rejects.toThrow("cancelled");
+    t.servers.stop();
+  });
+
+  it("drops a run's database while its server runs, even after another run failed to start; says so when there is none", async () => {
+    const own = setup({ external: "postgresql://me:pw@db.internal:5433/postgres", status: null });
+    await own.servers.create("postgresql", "rb_x_pr1_main", signal, () => undefined);
+    own.failCreateTimes(1);
+    own.failSelectTimes(1);
+    await expect(own.servers.create("postgresql", "rb_x_pr2_main", signal, () => undefined)).rejects.toThrow();
+    expect(await own.servers.drop("postgresql", "rb_x_pr1_main")).toBe(true);
+    expect(own.sql.slice(-dropped("rb_x_pr1_main").length)).toEqual(dropped("rb_x_pr1_main", "db.internal"));
+
+    const t = setup();
+    await t.servers.create("postgresql", "rb_x_pr1_main", signal, () => undefined);
+    t.report("absent");
+    const before = t.sql.length;
+    expect(await t.servers.drop("postgresql", "rb_x_pr1_main")).toBe(false);
+    expect(t.sql.length).toBe(before);
   });
 
   it("a server of your own (REVIEWBOT_POSTGRESQL_URL): nothing is started or stopped; the stages get a role of their own, never your admin", async () => {

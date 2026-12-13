@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { createServer } from "node:net";
 
@@ -24,11 +24,20 @@ export type PortUse = { port: number; pid?: number; command?: string };
 
 /** What the reaper reads: /proc on Linux, a fake in the tests. */
 export type ProcSource = {
+  /**
+   * The processes now. Tags the bot could not read itself come from the last `refresh`: a process
+   * started since then has none yet.
+   */
   list(): Proc[];
+  /**
+   * Reads the tags `list` could not read itself (another user's environ, through ReadAs), without
+   * blocking. Throws when they could not be read: "no tag" and "not read" are not the same.
+   */
+  refresh?(): Promise<void>;
   /** The start time of a process (to tell a pid from a new process that reused it), null when it is gone or a zombie. */
   alive(pid: number): string | null;
-  /** The pids that listen on a TCP port. */
-  listeners(port: number): number[];
+  /** The pids that listen on a TCP port; throws when they could not be read. */
+  listeners(port: number): number[] | Promise<number[]>;
 };
 
 export type ProcessReaper = {
@@ -79,6 +88,30 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export function createReaper(options: ReaperOptions): ProcessReaper {
   const kill = options.kill ?? ((pid, signal) => process.kill(pid, signal));
+  /**
+   * Stops the processes of a tag with every tag read: what is stopped by its tag must not be
+   * missed. When the tags could not all be read, what is known still goes, and the error follows.
+   */
+  const stopByTag = async (tagOrPrefix: string) => {
+    let failure: unknown = null;
+    try {
+      await options.source.refresh?.();
+    } catch (error) {
+      failure = error;
+    }
+    const stopped = await stop(options.source.list().filter((p) => ours(p) && p.tag !== undefined && matchesTag(p.tag, tagOrPrefix)));
+    if (failure) throw Object.assign(failure as Error, { stopped });
+    return stopped;
+  };
+  /** A reading of the tags in the background, for the sampler; one at a time. */
+  let refreshing: Promise<void> | null = null;
+  const refreshLater = () => {
+    if (refreshing || !options.source.refresh) return;
+    refreshing = options.source
+      .refresh()
+      .catch(() => undefined)
+      .finally(() => (refreshing = null));
+  };
   const graceMs = options.graceMs ?? 5_000;
   const portFree = options.portFree ?? canBind;
   const uids = new Set(options.uids);
@@ -106,9 +139,11 @@ export function createReaper(options: ReaperOptions): ProcessReaper {
   };
 
   /** The memory (MB) and the processor time (per process) of the tagged processes, from one reading. */
+  // From the tags read so far: the sampler never waits for a reader (a process of an untrusted user).
   const sampleByTag = (prefix: string) => {
     const memory = new Map<string, number>();
     const cpu = new Map<string, Map<string, number>>();
+    refreshLater();
     for (const p of options.source.list()) {
       if (!ours(p) || p.tag === undefined || !p.tag.startsWith(prefix)) continue;
       if (p.rssKb) memory.set(p.tag, (memory.get(p.tag) ?? 0) + p.rssKb / 1024);
@@ -121,8 +156,8 @@ export function createReaper(options: ReaperOptions): ProcessReaper {
     return { memory, cpu };
   };
   return {
-    stopTagged: (tagOrPrefix) => stop(options.source.list().filter((p) => ours(p) && p.tag !== undefined && matchesTag(p.tag, tagOrPrefix))),
-    stopAll: () => stop(options.source.list().filter(ours)),
+    stopTagged: stopByTag,
+    stopAll: async () => stop(options.source.list().filter(ours)),
     async freePorts(ports) {
       const busy: number[] = [];
       for (const port of ports) if (!(await portFree(port))) busy.push(port);
@@ -130,7 +165,7 @@ export function createReaper(options: ReaperOptions): ProcessReaper {
       const procs = options.source.list();
       const holders = new Map<number, Proc>();
       for (const port of busy) {
-        for (const pid of options.source.listeners(port)) {
+        for (const pid of await options.source.listeners(port)) {
           const proc = procs.find((p) => p.pid === pid);
           if (proc && ours(proc)) holders.set(pid, proc);
         }
@@ -141,7 +176,8 @@ export function createReaper(options: ReaperOptions): ProcessReaper {
       const busy: PortUse[] = [];
       for (const port of ports) {
         if (await portFree(port)) continue;
-        const pid = options.source.listeners(port)[0];
+        // The holder may be unknown (its fds could not be read): the port is busy all the same.
+        const pid = (await Promise.resolve(options.source.listeners(port)).catch((): number[] => []))[0];
         const proc = pid === undefined ? undefined : options.source.list().find((p) => p.pid === pid);
         busy.push({ port, ...(pid !== undefined ? { pid } : {}), ...(proc ? { command: proc.command } : {}) });
       }
@@ -170,10 +206,16 @@ export function systemReaper(uids: readonly number[], procRoot = "/proc", readAs
  * Reads /proc entries as the user that owns them. Root in a container has no CAP_SYS_PTRACE, and
  * without it the kernel hides another user's /proc/<pid>/environ and /proc/<pid>/fd even from root:
  * the tag of a process and the sockets it holds can only be read as its own user. `paths` are
- * environ files (their contents) and fd directories (ending with `/fd`: their link targets); what
- * cannot be read is missing from the result.
+ * environ files (their contents) and fd directories (ending with `/fd`: their link targets); a path
+ * that cannot be read (its process is gone) is missing from the result. Rejects when the reading
+ * itself failed (the reader was killed, stopped or timed out): nothing is known then.
  */
-export type ReadAs = (uid: number, paths: readonly string[]) => Map<string, string | string[]>;
+export type ReadAs = (uid: number, paths: readonly string[]) => Promise<Map<string, string | string[]>>;
+
+/** How long a reader may take before it is killed. */
+const READ_TIMEOUT_MS = 2_000;
+/** The most a reader may print. */
+const READ_MAX_BYTES = 64 * 1024 * 1024;
 
 /** Run as the user with an empty environment: prints the files and fd links of its arguments as JSON. */
 const READER = `const fs=require("fs");const out={};for(const p of process.argv.slice(1)){try{out[p]=p.endsWith("/fd")?fs.readdirSync(p).map((f)=>{try{return fs.readlinkSync(p+"/"+f)}catch{return ""}}):fs.readFileSync(p,"utf8")}catch{}}process.stdout.write(JSON.stringify(out))`;
@@ -183,21 +225,36 @@ const READER = `const fs=require("fs");const out={};for(const p of process.argv.
  * never root. Its output comes from a process of an untrusted user, so it is parsed as data: only
  * the paths asked for, only strings.
  */
-export function readAsUsers(users: readonly { uid: number; gid: number }[]): ReadAs {
-  return (uid, paths) => {
+export function readAsUsers(users: readonly { uid: number; gid: number }[], timeoutMs = READ_TIMEOUT_MS): ReadAs {
+  return async (uid, paths) => {
     const user = users.find((u) => u.uid === uid);
     if (!user || !paths.length) return new Map();
-    const child = spawnSync(process.execPath, ["-e", READER, ...paths], {
-      uid: user.uid,
-      gid: user.gid,
-      env: {},
-      cwd: "/",
-      encoding: "utf8",
-      timeout: 10_000,
-      maxBuffer: 64 * 1024 * 1024,
+    // Never synchronous: the reader runs as an untrusted user, whose code can stop it (SIGSTOP),
+    // and the bot must not wait for it. It is killed with SIGKILL, which a stopped process gets too.
+    const text = await new Promise<string>((resolve, reject) => {
+      const child = spawn(process.execPath, ["-e", READER, ...paths], { uid: user.uid, gid: user.gid, env: {}, cwd: "/", stdio: ["ignore", "pipe", "ignore"] });
+      const chunks: Buffer[] = [];
+      let size = 0;
+      let failed: string | null = null;
+      const fail = (why: string) => {
+        failed ??= why;
+        child.kill("SIGKILL");
+      };
+      const timer = setTimeout(() => fail(`it took more than ${timeoutMs} ms`), timeoutMs);
+      child.stdout.on("data", (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > READ_MAX_BYTES) fail("its output was too long");
+        else chunks.push(chunk);
+      });
+      child.on("error", (error) => fail(error.message));
+      child.on("close", (code, signal) => {
+        clearTimeout(timer);
+        if (failed) reject(new Error(`could not read /proc as user ${uid}: ${failed}`));
+        else if (code !== 0) reject(new Error(`could not read /proc as user ${uid}: the reader ended with ${signal ?? `exit ${code}`}`));
+        else resolve(Buffer.concat(chunks).toString("utf8"));
+      });
     });
-    if (child.status !== 0 || !child.stdout) return new Map();
-    return parseRead(child.stdout, paths);
+    return parseRead(text, paths);
   };
 }
 
@@ -288,38 +345,70 @@ export function procSource(root = "/proc", readAs?: ReadAs): ProcSource {
       .find((entry) => entry.startsWith(`${PROCESS_TAG}=`))
       ?.slice(PROCESS_TAG.length + 1);
   const add = (byUid: Map<number, string[]>, uid: number, p: string) => byUid.set(uid, [...(byUid.get(uid) ?? []), p]);
-  /** The paths, grouped by their user, read as that user. */
-  const readBatched = (byUid: Map<number, string[]>) => {
+  /**
+   * The paths, grouped by their user, read as that user; a failed reading is tried once more, then
+   * it throws (the caller must not take "not read" for "nothing there").
+   */
+  const readBatched = async (byUid: Map<number, string[]>) => {
     const all = new Map<string, string | string[]>();
-    if (readAs) for (const [uid, paths] of byUid) for (const [p, value] of readAs(uid, paths)) all.set(p, value);
+    if (!readAs) return all;
+    for (const [uid, paths] of byUid) {
+      let read: Map<string, string | string[]>;
+      try {
+        read = await readAs(uid, paths);
+      } catch {
+        read = await readAs(uid, paths);
+      }
+      for (const [p, value] of read) all.set(p, value);
+    }
     return all;
+  };
+  /** The tags read as their user, by process (`<pid>@<start time>`: a tag never changes); null: none. */
+  const tags = new Map<string, string | null>();
+  /** What the last `list` could not read itself and has no tag for yet. */
+  let unknown: { key: string; uid: number; path: string }[] = [];
+  const list = (): Proc[] => {
+    const procs: Proc[] = [];
+    const seen = new Set<string>();
+    unknown = [];
+    for (const pid of pids()) {
+      const s = stat(pid);
+      const starttime = s && s.state !== "Z" && s.state !== "X" ? s.starttime : null;
+      const { uid, rssKb } = statusOf(pid);
+      if (!starttime || uid === null) continue;
+      const key = `${pid}@${starttime}`;
+      seen.add(key);
+      const environ = read(`${root}/${pid}/environ`);
+      let tag = environ === null ? undefined : tagIn(environ.toString("utf8"));
+      if (environ === null) {
+        const known = tags.get(key);
+        if (known !== undefined) tag = known ?? undefined;
+        else if (readAs) unknown.push({ key, uid, path: `${root}/${pid}/environ` });
+      }
+      const command = (read(`${root}/${pid}/cmdline`)?.toString("utf8") ?? "").split("\0").filter(Boolean).join(" ");
+      procs.push({ pid, uid, starttime, command, ...(tag !== undefined ? { tag } : {}), ...(rssKb !== undefined ? { rssKb } : {}), ...(s?.cpuMs !== undefined ? { cpuMs: s.cpuMs } : {}) });
+    }
+    for (const key of tags.keys()) if (!seen.has(key)) tags.delete(key);
+    return procs;
   };
   return {
     alive,
-    list() {
-      const procs: Proc[] = [];
-      const unread = new Map<number, string[]>();
-      for (const pid of pids()) {
-        const s = stat(pid);
-        const starttime = s && s.state !== "Z" && s.state !== "X" ? s.starttime : null;
-        const { uid, rssKb } = statusOf(pid);
-        if (!starttime || uid === null) continue;
-        const environ = read(`${root}/${pid}/environ`);
-        if (environ === null) add(unread, uid, `${root}/${pid}/environ`);
-        const tag = environ === null ? undefined : tagIn(environ.toString("utf8"));
-        const command = (read(`${root}/${pid}/cmdline`)?.toString("utf8") ?? "").split("\0").filter(Boolean).join(" ");
-        procs.push({ pid, uid, starttime, command, ...(tag !== undefined ? { tag } : {}), ...(rssKb !== undefined ? { rssKb } : {}), ...(s?.cpuMs !== undefined ? { cpuMs: s.cpuMs } : {}) });
-      }
+    list,
+    async refresh() {
+      list();
+      if (!unknown.length) return;
+      const asked = unknown;
+      const byUid = new Map<number, string[]>();
+      for (const u of asked) add(byUid, u.uid, u.path);
       // Another user's environ, read as that user.
-      const late = readBatched(unread);
-      for (const p of procs) {
-        const environ = late.get(`${root}/${p.pid}/environ`);
-        const tag = typeof environ === "string" ? tagIn(environ) : undefined;
-        if (tag !== undefined) p.tag = tag;
+      const late = await readBatched(byUid);
+      for (const u of asked) {
+        const environ = late.get(u.path);
+        // Missing: the process ended meanwhile (or is not readable even as its user); asked again next time.
+        if (typeof environ === "string") tags.set(u.key, tagIn(environ) ?? null);
       }
-      return procs;
     },
-    listeners(port) {
+    async listeners(port) {
       // Sockets in LISTEN (0A) on the port, by inode; then the processes holding them.
       const inodes = new Set<string>();
       for (const file of ["tcp", "tcp6"]) {
@@ -357,7 +446,7 @@ export function procSource(root = "/proc", readAs?: ReadAs): ProcSource {
         });
         if (holds(targets)) holders.push(pid);
       }
-      for (const [p, targets] of readBatched(unread)) {
+      for (const [p, targets] of await readBatched(unread)) {
         const pid = Number(p.slice(root.length + 1, -"/fd".length));
         if (Array.isArray(targets) && Number.isInteger(pid) && holds(targets)) holders.push(pid);
       }

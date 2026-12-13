@@ -4,9 +4,9 @@ import { runCommandStage } from "../stages/command.js";
 import { runReviewStage } from "../stages/review/review.js";
 import type { ReviewVerdict } from "../stages/review/verdict.js";
 import type { StageContext, StageOutcome } from "../stages/types.js";
-import { errorMessage, serialized, shortSha } from "../util.js";
-import { gateChecks, mergeDecision, statusContext } from "./decisions.js";
-import { addWorktree, buildTestMerge, removeWorktree, type TestMerge } from "./git.js";
+import { errorMessage, serialized, shortSha, sleep } from "../util.js";
+import { gateChecks, isEligiblePullRequest, mergeDecision, statusContext, type PullRequestSummary } from "./decisions.js";
+import { addWorktree, buildTestMerge, removeWorktree, repoDir, type TestMerge } from "./git.js";
 import { getBranchSha, getPullRequest, lastReport, mergePullRequest, postReport, setStatus, type CommitState } from "./github.js";
 import { buildReport, failureExcerpt, type StageReportInput } from "./report.js";
 import type { Job } from "./queue.js";
@@ -21,7 +21,7 @@ import { slotPort } from "../stages/command.js";
 import type { pruneRepoCache } from "./repo-cache.js";
 import type { ReviewSlots } from "./review-slots.js";
 import { localEnds, stageCount, stageSlots, type LocalEnds } from "./stage-slots.js";
-import { mayRunRemotely, type RemoteCandidate, type RemoteRunner, type Reservation } from "../helpers/remote.js";
+import { depsScope, mayRunRemotely, type RemoteCandidate, type RemoteRunner, type Reservation } from "../helpers/remote.js";
 import { choosePlace } from "../helpers/placement.js";
 import type { CommandStage } from "../config/schema.js";
 import { containerCpus, stageBudgetMb, stageKey, stageStats, type StageStats } from "./stage-stats.js";
@@ -45,8 +45,29 @@ const LIST_MAX_BYTES = 16 * 1024 * 1024;
 /** A stage waiting for room here asks this often whether a helper would finish it sooner now. */
 const PLACE_RECHECK_MS = 3_000;
 
-/** Why a job was stopped from outside. */
-export type AbortReason = "superseded" | "cancelled" | "shutdown";
+/** How many times a final status (success, failure, error) is posted before it is given up. */
+const FINAL_STATUS_ATTEMPTS = 3;
+/** The pause before the second attempt of a final status; the third waits twice as long. */
+const STATUS_RETRY_MS = 2_000;
+
+/** Why a head is checked again when GitHub's refs/pull/N/head had not caught up with it yet. */
+export const REF_LAG_REASON = "refs/pull/N/head lagged behind the head";
+/** How long that second check waits for GitHub to update the ref. */
+const REF_LAG_DELAY_MS = 30_000;
+
+/** How many times the merge gate reads the pull request or the base branch before it gives up. */
+const GATE_READ_ATTEMPTS = 3;
+const GATE_RETRY_MS = 3_000;
+
+/**
+ * Why a job was stopped from outside. `withdrawn`: the pull request was closed, turned into a draft
+ * or moved off the base branch: there is nothing left to merge.
+ */
+export type AbortReason = "superseded" | "cancelled" | "shutdown" | "withdrawn";
+
+/** The run's status once it was stopped for `reason`. */
+const stoppedStatus = (reason: AbortReason): RunRecord["status"] =>
+  reason === "superseded" ? "superseded" : reason === "cancelled" ? "cancelled" : reason === "withdrawn" ? "stale" : "error";
 
 export type ExecutorDeps = {
   env: Env;
@@ -54,8 +75,13 @@ export type ExecutorDeps = {
   redact: (text: string) => string;
   /** Stored API keys of the AI providers (review stages only). */
   aiKey?: (providerId: string) => string | undefined;
-  /** Queues the same head again after the job (the base branch moved). */
-  requeue: (job: Job, why: string) => void;
+  /** Queues the same head again after the job (the base branch moved), after `delayMs` when given. */
+  requeue: (job: Job, why: string, delayMs?: number) => void;
+  /**
+   * Offers the pull request's head as GitHub has it now, when it is not the head this job was for
+   * (the job found itself stale): it is queued when it is eligible and not queued yet.
+   */
+  offer?: (pr: PullRequestSummary, why: string) => void;
   /** Overridable for tests. */
   stageRunner?: (ctx: StageContext, stage: Stage) => Promise<StageOutcome>;
   /** Makes and drops the repository's databases (src/core/databases.ts). */
@@ -65,6 +91,8 @@ export type ExecutorDeps = {
   processes?: ProcessReaper;
   /** Used by the bot after a job, not here: keeps a repository's cache folder under its limit (src/core/repo-cache.ts). */
   pruneCache?: typeof pruneRepoCache;
+  /** Used by the bot, not here: deletes the clone and the cache folder of a repository removed from the configuration. */
+  removeRepoFiles?: (env: Env, repo: string, idle: () => boolean) => Promise<boolean>;
   /** The pool every command stage takes its room from (src/core/stage-slots.ts); the process's one when left out. */
   stageSlots?: ReviewSlots;
   /** The learned time and memory of command stages (src/core/stage-stats.ts); the process's one when left out. */
@@ -83,6 +111,16 @@ export type ExecutorDeps = {
   shardStats?: ShardStats;
   /** Runs a split stage's list command; for tests. */
   listRunner?: typeof runProcess;
+  /** The pause before a failed final status is posted again; for tests. */
+  statusRetryMs?: number;
+  /**
+   * The repository (undefined once removed) and the settings as they are now. The merge gate reads
+   * them again right before merging: merging turned off, a repository disabled, a label renamed or
+   * a stage turned on while the run ran apply to it. The job's copies when left out.
+   */
+  current?: () => { repo: RepoConfig | undefined; settings: Settings };
+  /** The pause before a failed read of the merge gate is tried again; for tests. */
+  gateRetryMs?: number;
 };
 
 type GitHubOps = {
@@ -146,6 +184,42 @@ type Joined = {
 /** The ten ports of a slot (see slotPort). */
 const slotPorts = (slot: number) => Array.from({ length: 10 }, (_, i) => slotPort(slot, i));
 
+/**
+ * The port numbers `n` of REVIEWBOT_PORT_<n> (1…size) the shards running here hold: each takes one no
+ * other shard of the run here holds, whatever its stage, and gives it back when it ends. With all
+ * taken, the next waits for one.
+ */
+export function portPool(size: number) {
+  const free = Array.from({ length: size }, (_, i) => i + 1);
+  const waiting: ((n: number) => void)[] = [];
+  return {
+    acquire(signal: AbortSignal): Promise<number> {
+      if (signal.aborted) return Promise.reject(signal.reason);
+      const n = free.shift();
+      if (n !== undefined) return Promise.resolve(n);
+      return new Promise((resolve, reject) => {
+        const take = (k: number) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(k);
+        };
+        const onAbort = () => {
+          const at = waiting.indexOf(take);
+          if (at >= 0) waiting.splice(at, 1);
+          reject(signal.reason);
+        };
+        waiting.push(take);
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+    },
+    release(n: number): void {
+      const next = waiting.shift();
+      if (next) return next(n);
+      free.push(n);
+      free.sort((a, b) => a - b);
+    },
+  };
+}
+
 const worktreeName = (job: Job) => `${job.repo.replace("/", "-").toLowerCase()}-${job.number}-${job.sha.slice(0, 12)}`;
 
 const defaultStageRunner = (ctx: StageContext, stage: Stage) => (stage.kind === "command" ? runCommandStage(ctx, stage) : runReviewStage(ctx, stage));
@@ -183,9 +257,53 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
   const instance = (db: Database, stageId?: string): Instance => ({ ...db, name: databaseName(job.repo, job.number, db.id, stageId) });
   const jobLog = (text: string) => deps.runs.appendLog(run.id, "job", `[${new Date().toISOString()}] ${text}\n`);
   const targetUrl = settings.publicUrl ? `${settings.publicUrl.replace(/\/$/, "")}/#/runs/${run.id}` : undefined;
-  const status = (stageId: string, state: CommitState, text: string) =>
-    gh.setStatus(job.repo, job.sha, statusContext(stageId), state, deps.redact(text), targetUrl).catch((e) => jobLog(`status ${stageId} failed: ${errorMessage(e)}`));
+  /**
+   * The commit statuses of each context go out one after another, in the order they were asked for:
+   * a gh call started earlier can end later, and a progress status landing after the stage's final
+   * one would leave the context pending for good. A final status is tried again a few times (a
+   * GitHub hiccup must not leave it pending); a progress status is not, and one that says what the
+   * last one said is not posted again. A failure is logged; the run goes on.
+   */
+  const chains = new Map<string, Promise<void>>();
+  const asked = new Map<string, string>();
+  /** How many statuses each context was asked for: a progress whose turn comes after a newer one was asked is skipped. */
+  const askedCount = new Map<string, number>();
+  const post = async (stageId: string, state: CommitState, text: string, seq: number) => {
+    // GitHub slow or down: only the latest progress matters, so older ones do not queue up behind it.
+    if (state === "pending" && askedCount.get(stageId) !== seq) return;
+    const attempts = state === "pending" ? 1 : FINAL_STATUS_ATTEMPTS;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await gh.setStatus(job.repo, job.sha, statusContext(stageId), state, deps.redact(text), targetUrl);
+        return;
+      } catch (error) {
+        if (attempt >= attempts) {
+          jobLog(`status ${stageId} failed: ${deps.redact(errorMessage(error))}`);
+          return;
+        }
+        await sleep((deps.statusRetryMs ?? STATUS_RETRY_MS) * attempt);
+      }
+    }
+  };
+  const status = (stageId: string, state: CommitState, text: string): Promise<void> => {
+    const said = `${state}:${text}`;
+    if (state === "pending" && asked.get(stageId) === said) return chains.get(stageId) ?? Promise.resolve();
+    asked.set(stageId, said);
+    const seq = (askedCount.get(stageId) ?? 0) + 1;
+    askedCount.set(stageId, seq);
+    const next = (chains.get(stageId) ?? Promise.resolve()).then(() => post(stageId, state, text, seq));
+    chains.set(stageId, next);
+    return next;
+  };
   const statusAll = (state: CommitState, text: string) => Promise.all(stages.map((s) => status(s.id, state, text)));
+  /** Resolves when every status asked for so far has been posted (or given up). */
+  const statusesPosted = async () => {
+    while ([...chains.values()].length) {
+      const pending = [...chains.values()];
+      await Promise.all(pending);
+      if ([...chains.values()].every((c, k) => c === pending[k])) return;
+    }
+  };
   const verdicts: Record<string, ReviewVerdict> = {};
   /** The batch results of each AI review stage, for the incremental-retry marker. */
   const batchResults: Record<string, BatchResult[]> = {};
@@ -246,7 +364,51 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
     return run;
   };
   const abortText = (reason: unknown) =>
-    reason === "superseded" ? "Superseded by a newer commit" : reason === "cancelled" ? "Cancelled by admin" : "Interrupted: ReviewBot stopped; runs again on start";
+    reason === "superseded"
+      ? "Superseded by a newer commit"
+      : reason === "cancelled"
+        ? "Cancelled by admin"
+        : reason === "withdrawn"
+          ? "Not checked: the pull request was closed, turned into a draft or moved off the base branch"
+          : "Interrupted: ReviewBot stopped; runs again on start";
+
+  /**
+   * refs/pull/N/head named another commit than this job's. The pull request as GitHub has it now
+   * says why, so no head is left unchecked: its head is this one (the ref had not caught up yet: it is
+   * checked again shortly, once), or another one (offered to the queue: a stale scan result or an old
+   * event may have queued this head after it, or the branch went back to an earlier commit).
+   */
+  const staleHead = async (): Promise<RunRecord> => {
+    let current: PullRequestSummary | null = null;
+    try {
+      current = await gh.getPullRequest(job.repo, job.number);
+    } catch (error) {
+      jobLog(`the pull request could not be read after a stale test merge: ${deps.redact(errorMessage(error))}`);
+    }
+    // Unread, the head may well be this one: it is tried again like a lagging ref, never called changed.
+    if (!current) {
+      if (job.reason !== REF_LAG_REASON) {
+        void statusAll("pending", "The pull request could not be read; checking again shortly");
+        deps.requeue(job, REF_LAG_REASON, REF_LAG_DELAY_MS);
+        return finish("stale", "The test merge was stale and the pull request could not be read; queued to check again");
+      }
+      void statusAll("error", "Not checked: the pull request could not be read; rerun_pr checks it again");
+      return finish("stale", "The test merge was stale and the pull request still could not be read");
+    }
+    if (current.headSha === job.sha) {
+      if (job.reason !== REF_LAG_REASON) {
+        void statusAll("pending", "GitHub had not updated the pull request yet; checking again shortly");
+        deps.requeue(job, REF_LAG_REASON, REF_LAG_DELAY_MS);
+        return finish("stale", "GitHub's refs/pull/N/head lagged behind this head; queued to check again");
+      }
+      void statusAll("error", "GitHub did not update refs/pull/N/head to this head; rerun_pr checks it again");
+      return finish("stale", "GitHub's refs/pull/N/head still lagged behind this head");
+    }
+    // Not left pending: this head is not the one to check.
+    void statusAll("error", "Not checked: the pull request's head changed");
+    deps.offer?.(current, "head changed before a check started");
+    return finish("stale", "The pull request's head changed before the run started");
+  };
 
   save();
   jobLog(`checking ${job.repo}#${job.number} @ ${shortSha(job.sha)} (${job.reason}) in slot ${job.slot ?? 0}; stages: ${stages.map((s) => `${s.id}(${s.group})`).join(", ") || "none"}`);
@@ -313,8 +475,9 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
   const dropDatabases = async (made: readonly Instance[], log: (text: string) => void) => {
     for (const db of [...made].reverse()) {
       try {
-        await dbOps().drop(db.kind, db.name);
-        log(`[${new Date().toISOString()}] database ${db.id}: dropped ${db.name}\n`);
+        const dropped = await dbOps().drop(db.kind, db.name);
+        if (dropped === false) jobLog(`database ${db.name} was not dropped: its server is not running (dropped at the next start)`);
+        else log(`[${new Date().toISOString()}] database ${db.id}: dropped ${db.name}\n`);
       } catch (error) {
         jobLog(`database ${db.name} may be left behind (dropped at the next start): ${deps.redact(errorMessage(error))}`);
       }
@@ -366,12 +529,12 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
     return env;
   };
   try {
-    await statusAll("pending", `Preparing the test merge with ${repo.baseBranch}`);
+    void statusAll("pending", `Preparing the test merge with ${repo.baseBranch}`);
     const target = await gh.testMerge(deps.env, repo, job);
     if (target.kind === "stale") {
       // It never checked anything: the next check of the pull request takes its number.
       delete run.attempt;
-      return finish("stale", "A newer commit was pushed before the run started");
+      return await staleHead();
     }
     if (target.kind === "conflict") {
       for (const s of run.stages) Object.assign(s, { state: "failure", description: `Conflicts with ${repo.baseBranch}` });
@@ -389,11 +552,18 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
     // The slot is this run's now, and nothing of it runs yet: whatever an earlier run in the slot
     // left running goes, and the slot's ports must be free before a stage can listen on them.
     const slot = stageJob.slot;
-    const leftovers = await procs.stopTagged(slotTagPrefix(slot));
-    if (leftovers.length) jobLog(deps.redact(`stopped ${leftovers.length} process${leftovers.length > 1 ? "es" : ""} an earlier run in slot ${slot} left running: ${describeProcs(leftovers)}`));
+    // A reading of /proc that failed (pull request code can kill its reader) is logged: the check of
+    // the slot's ports below still decides whether the run can use the slot.
+    try {
+      const leftovers = await procs.stopTagged(slotTagPrefix(slot));
+      if (leftovers.length) jobLog(deps.redact(`stopped ${leftovers.length} process${leftovers.length > 1 ? "es" : ""} an earlier run in slot ${slot} left running: ${describeProcs(leftovers)}`));
+    } catch (error) {
+      jobLog(`could not stop what an earlier run in slot ${slot} left running: ${errorMessage(error)}`);
+    }
     // Then whatever of runner or reviewer still listens on the slot's ports, tagged or not.
-    const holders = await procs.freePorts(slotPorts(slot));
-    if (holders.length) jobLog(deps.redact(`stopped ${holders.length} process${holders.length > 1 ? "es" : ""} that still listened on the ports of slot ${slot}: ${describeProcs(holders)}`));
+    // freeSlotPorts (defined above, next to the stage's own port cleanup) catches a failed /proc
+    // reader and logs "could not free the ports of slot N", so busyPorts below still decides.
+    await freeSlotPorts(slot, jobLog);
     const busy = await procs.busyPorts(slotPorts(slot));
     if (busy.length) {
       // The command line stays in the job log (redacted): the error goes to GitHub, and a command line can hold anything.
@@ -401,7 +571,8 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
       const what = busy.map((b) => `${b.port}${b.pid !== undefined ? ` (pid ${b.pid})` : ""}`).join(", ");
       throw new Error(`port${busy.length > 1 ? "s" : ""} ${what} of slot ${slot} still in use by a process that is not this run's; stop it and check again`);
     }
-    for (const s of stages) await status(s.id, "pending", "Waiting for earlier stages");
+    // Not awaited: each context's statuses keep their order, and the first stage need not wait for GitHub.
+    void statusAll("pending", "Waiting for earlier stages");
 
     // The memory of the command stages, by their process tags (a server in a session of its own counts too).
     const tagPrefix = runTagPrefix(slot, run.id);
@@ -441,6 +612,8 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
     jobSignal.addEventListener("abort", onJobAbort, { once: true });
     const states = () => run.stages.map((s) => s.state);
     let firstFailure: string | null = null;
+    // The shards here of every split stage of the run share the slot's nine numbered ports.
+    const shardPorts = portPool(9);
 
     // Incremental retries (src/core/retry.ts): a review stage reviews its batches that failed in the
     // last report first. The stages run in their groups either way, and every stage has to pass on
@@ -561,10 +734,13 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
         },
         signal: controllers[i].signal,
         log: (text) => deps.runs.appendLog(run.id, stage.id, text),
+        // The step does not wait for GitHub (src/stages/command.ts awaits this before each step).
+        // Nothing after the stage's end: a late progress (a shard, a helper) never follows its final status.
         progress: async (description) => {
+          if (record.state !== "running") return;
           record.description = description;
           save();
-          await status(stage.id, "pending", description);
+          void status(stage.id, "pending", description);
         },
         detail: (detail) => {
           Object.assign(record, structuredClone(detail));
@@ -601,7 +777,8 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
         if (r.lost && !controllers[i].signal.aborted) {
           // The helper is gone or could not run it: it runs again here, and what it did there counts for nothing.
           ctx.log(`\n[${new Date().toISOString()}] ${h.name}: ${r.description}; it runs again here, and what it did there is not used\n`);
-          record.where = { helperId: h.id, helper: h.name, fellBack: r.description };
+          // The place it held there, for the Today strip of the Helpers page.
+          record.where = { helperId: h.id, helper: h.name, fellBack: r.description, ...(record.slotAt ? { sentAt: record.slotAt } : {}), droppedAt: Date.now() };
           delete record.slotAt;
           save();
           await ctx.progress(`${h.name} dropped it; running it here`);
@@ -628,6 +805,8 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
         const listStop = new AbortController();
         const stopList = () => listStop.abort();
         signal.addEventListener("abort", stopList, { once: true });
+        // Stopped while its progress status was posted: the list command does not start.
+        if (signal.aborted) listStop.abort();
         let listBytes = 0;
         const listed = await (deps.listRunner ?? runProcess)("sh", ["-c", split.list], {
           cwd: ctx.tree,
@@ -673,7 +852,7 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
         let remote = deps.remote && mayRunRemotely(stage, repo, totalMs) ? deps.remote : null;
         let depsKey: string | null = null;
         try {
-          depsKey = remote ? remote.depsKey(ctx.tree, `${job.repo}#${job.number}@${stageJob!.mergeSha}/${run.stages.filter((s) => isFinished(s.state)).length}`) : null;
+          depsKey = remote ? remote.depsKey(ctx.tree, depsScope(repoDir(deps.env, job.repo), job.repo, job.number, stageJob!.mergeSha, run.stages.filter((s) => isFinished(s.state)).length)) : null;
         } catch (error) {
           ctx.log(`[${new Date().toISOString()}] not on a helper: ${errorMessage(error)}\n`);
           remote = null;
@@ -755,13 +934,14 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
           for (const r of reservations) r?.release();
           return { state: "error", description: `could not write the shards' lists of test files: ${errorMessage(error)}` };
         }
-        const shardStage = (k: number): CommandStage => ({
+        /** Shard k as it runs; `port`: the n of its REVIEWBOT_PORT_<n> (a helper runs it in a slot of its own: k). */
+        const shardStage = (k: number, port = k): CommandStage => ({
           ...stage,
           id: shardId(k),
           split: undefined,
           steps: stage.steps.map((step) => ({
             ...step,
-            env: { ...step.env, REVIEWBOT_SHARD: `${k}/${n}`, REVIEWBOT_SHARD_FILES: listRel(k), REVIEWBOT_SHARD_REPORT: reportRel(k), REVIEWBOT_SHARD_PORT: `\${REVIEWBOT_PORT_${k}}`, ...(cpusOf(shards[k - 1]) !== null ? { REVIEWBOT_SHARD_CPUS: String(cpusOf(shards[k - 1])) } : {}) },
+            env: { ...step.env, REVIEWBOT_SHARD: `${k}/${n}`, REVIEWBOT_SHARD_FILES: listRel(k), REVIEWBOT_SHARD_REPORT: reportRel(k), REVIEWBOT_SHARD_PORT: `\${REVIEWBOT_PORT_${port}}`, ...(cpusOf(shards[k - 1]) !== null ? { REVIEWBOT_SHARD_CPUS: String(cpusOf(shards[k - 1])) } : {}) },
           })),
         });
         // The step that runs the tests: the first that reads the list (else the last); the ones before it are setup.
@@ -887,7 +1067,7 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
               return checked(k, report, placeKey({ kind: "helper", id: place.id }), r.sendMs ?? null, `(on ${place.name})`);
             }
             log(`\n[${new Date().toISOString()}] ${place.name}: ${outcome.description}; it runs again here, and what it did there is not used\n`);
-            r.where = { helperId: place.id, helper: place.name, fellBack: outcome.description };
+            r.where = { helperId: place.id, helper: place.name, fellBack: outcome.description, sentAt: sent, droppedAt: Date.now() };
             delete r.steps;
             save();
           }
@@ -901,13 +1081,18 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
           const unhold = ends.hold(shards[k - 1].plannedMs);
           const own = repo.databases.filter((db) => databaseMode(stage, db.id) === "own").map((db) => instance(db, sStage.id));
           const made: Instance[] = [];
+          let port: number | null = null;
           try {
+            // A port no other shard here holds, of this stage or another split stage of the run.
+            port = await shardPorts.acquire(shardSignal);
+            const hereStage = shardStage(k, port);
+            const hereCtx: StageContext = { ...shardCtx, stage: hereStage };
             r.slotAt = Date.now();
             save();
             const failed = await makeDatabases(own, made, shardSignal, (text) => void progress(text), log);
             if (failed) return { state: "error", description: failed };
-            shardCtx.databaseEnv = databaseEnv(stage, own);
-            const outcome = await runStage(shardCtx, sStage);
+            hereCtx.databaseEnv = databaseEnv(stage, own);
+            const outcome = await runStage(hereCtx, hereStage);
             // Its processor time before its processes are stopped, as for a stage.
             const cpuAtEnd = cpuNow(tag)();
             await stopLeft(tag, log);
@@ -931,6 +1116,8 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
           } finally {
             await stopLeft(tag, log);
             await dropDatabases(made, log);
+            // After its processes stopped: nothing of it listens on the port any more.
+            if (port !== null) shardPorts.release(port);
             unhold();
             release();
           }
@@ -1032,7 +1219,7 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
             let remote = deps.remote && mayRunRemotely(stage, repo, estimate.durationMs) ? deps.remote : null;
             let key: string | null = null;
             try {
-              key = remote ? remote.depsKey(ctx.tree, `${job.repo}#${job.number}@${stageJob!.mergeSha}/${run.stages.filter((s) => isFinished(s.state)).length}`) : null;
+              key = remote ? remote.depsKey(ctx.tree, depsScope(repoDir(deps.env, job.repo), job.repo, job.number, stageJob!.mergeSha, run.stages.filter((s) => isFinished(s.state)).length)) : null;
             } catch (error) {
               // A lockfile that cannot be read right now: no helper for this stage, it runs here as before.
               ctx.log(`[${new Date().toISOString()}] not on a helper: ${errorMessage(error)}\n`);
@@ -1162,7 +1349,8 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
         if (stage.kind === "command" && state === "success" && record.slotAt && (!record.where || record.where.fellBack)) stats.record(stageKey(job.repo, stage.id), record.finishedAt - record.slotAt, peak ?? null, cpuMs || null);
         save();
         jobLog(`stage ${stage.id}: ${state} (${description})`);
-        await status(stage.id, commit, description);
+        // Not awaited: the next group starts now; the merge gate waits for every status (statusesPosted).
+        void status(stage.id, commit, description);
         tick();
       })();
     };
@@ -1204,13 +1392,13 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
       s.state = "skipped";
       s.description = jobSignal.aborted ? abortText(jobSignal.reason) : `Not run: ${firstFailure ?? "an earlier stage"} failed`;
       const commit: CommitState = jobSignal.aborted && jobSignal.reason !== "cancelled" ? "error" : "failure";
-      await status(stages[i].id, commit, s.description);
+      void status(stages[i].id, commit, s.description);
     }
     save();
 
     if (jobSignal.aborted) {
       const reason = jobSignal.reason as AbortReason;
-      return finish(reason === "superseded" ? "superseded" : reason === "cancelled" ? "cancelled" : "error", abortText(reason));
+      return finish(stoppedStatus(reason), abortText(reason));
     }
     if (!jobSucceeded(states())) {
       const failed = run.stages.filter((s) => s.state !== "success" && s.state !== "skipped");
@@ -1221,8 +1409,34 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
     // Merge. The gate and the merge are one step per repository: with parallel runs, two pull
     // requests checked on the same base must not both read that base and both merge (the second
     // would land on a base it was never checked with). The second one reads the moved base here.
-    const result = await serialized(`merge:${job.repo.toLowerCase()}`, async (): Promise<{ status: "requeued" | "passed" | "merged"; outcome: string }> => {
-      const [current, currentBaseSha] = await Promise.all([gh.getPullRequest(job.repo, job.number), gh.getBranchSha(job.repo, repo.baseBranch)]);
+    // Every stage's final status is on GitHub before the merge (a branch protection may require them).
+    await statusesPosted();
+    /** A read of the gate, tried again after a failure (it decides nothing: the decision is made on what it read). */
+    const gateRead = async <T>(what: string, read: () => Promise<T>): Promise<T> => {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          return await read();
+        } catch (error) {
+          if (attempt >= GATE_READ_ATTEMPTS || jobSignal.aborted) throw error;
+          jobLog(`merge gate: reading ${what} failed (${deps.redact(errorMessage(error))}); trying again`);
+          await sleep((deps.gateRetryMs ?? GATE_RETRY_MS) * attempt);
+        }
+      }
+    };
+    const readPullRequest = () => gateRead("the pull request", () => gh.getPullRequest(job.repo, job.number));
+    const readBase = () => gateRead(repo.baseBranch, () => gh.getBranchSha(job.repo, repo.baseBranch));
+    /**
+     * A check cancelled (or superseded) while it waited for the gate stops here: nothing merges and
+     * nothing is queued again. A shutdown lets a run that passed everything still merge.
+     */
+    const stopIfAborted = () => {
+      if (jobSignal.aborted && jobSignal.reason !== "shutdown") throw jobSignal.reason;
+    };
+    const result = await serialized(`merge:${job.repo.toLowerCase()}`, async (): Promise<{ status: "requeued" | "passed" | "merged"; outcome: string; why?: string }> => {
+      stopIfAborted();
+      const [current, currentBaseSha] = await Promise.all([readPullRequest(), readBase()]);
+      // The configuration now, not the copy this run started with.
+      const now = deps.current ? deps.current() : { repo, settings };
       const mergeInput = {
         stages: run.stages.map((s) => ({ id: s.id, state: s.state })),
         checkedSha: job.sha,
@@ -1231,20 +1445,48 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
         currentBaseSha,
         repo: job.repo,
         baseBranch: repo.baseBranch,
-        doNotMergeLabel: repo.doNotMergeLabel,
+        doNotMergeLabel: now.repo?.doNotMergeLabel ?? repo.doNotMergeLabel,
       };
       run.gate = gateChecks(mergeInput);
       const decision = mergeDecision(mergeInput);
-      if (decision.recheck) return { status: "requeued", outcome: decision.reason };
+      if (decision.recheck) {
+        stopIfAborted();
+        return { status: "requeued", outcome: decision.reason, why: `${repo.baseBranch} moved` };
+      }
       if (!decision.merge) return { status: "passed", outcome: `Not merged: ${decision.reason}` };
-      if (!repo.merge || !settings.mergeEnabled) return { status: "passed", outcome: "Every stage passed; merging is turned off" };
-      await gh.mergePullRequest(job.repo, job.number, job.sha, repo.mergeMethod);
+      if (!now.repo?.enabled) return { status: "passed", outcome: "Every stage passed; the repository was removed or disabled during the check" };
+      if (!now.repo.merge || !now.settings.mergeEnabled) return { status: "passed", outcome: "Every stage passed; merging is turned off" };
+      // A stage turned on during the check never ran on this head: it must pass first.
+      const added = activeStages(now.repo).filter((s) => !stages.some((x) => x.id === s.id));
+      if (added.length) {
+        stopIfAborted();
+        const names = added.map((s) => s.id).join(", ");
+        return { status: "requeued", outcome: `Not merged: ${names} turned on during the check`, why: `${names} turned on` };
+      }
+      stopIfAborted();
+      try {
+        await gh.mergePullRequest(job.repo, job.number, job.sha, repo.mergeMethod);
+      } catch (error) {
+        // The answer was lost, or the base moved in the meantime: what GitHub has now decides.
+        const after = await readPullRequest().catch(() => null);
+        if (after?.merged && after.headSha === job.sha) {
+          jobLog(`merge answered with an error, but the pull request is merged: ${deps.redact(errorMessage(error))}`);
+          return { status: "merged", outcome: decision.reason };
+        }
+        const baseNow = after ? await readBase().catch(() => null) : null;
+        if (after && baseNow && baseNow !== target.baseSha && after.headSha === job.sha && isEligiblePullRequest(after, job.repo, repo.baseBranch)) {
+          jobLog(`merge refused: ${deps.redact(errorMessage(error))}; ${repo.baseBranch} moved, so it is checked again`);
+          return { status: "requeued", outcome: `${repo.baseBranch} moved since the check`, why: `${repo.baseBranch} moved` };
+        }
+        throw error;
+      }
       return { status: "merged", outcome: decision.reason };
     });
     if (result.status === "requeued") {
+      const why = result.why ?? result.outcome;
       // Pending again, so a restart before the recheck still picks it up.
-      await statusAll("pending", `${repo.baseBranch} moved; queued to check again`);
-      deps.requeue(job, `${repo.baseBranch} moved`);
+      await statusAll("pending", `${why}; queued to check again`);
+      deps.requeue(job, why);
       return finish("requeued", result.outcome);
     }
     return finishWithReport(result.status, result.outcome);
@@ -1253,7 +1495,7 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
       const reason = jobSignal.reason as AbortReason;
       for (const s of run.stages) if (!["success", "failure"].includes(s.state)) Object.assign(s, { state: "cancelled", description: abortText(reason) });
       await statusAll(reason === "cancelled" ? "failure" : "error", abortText(reason));
-      return finish(reason === "superseded" ? "superseded" : reason === "cancelled" ? "cancelled" : "error", abortText(reason));
+      return finish(stoppedStatus(reason), abortText(reason));
     }
     const message = deps.redact(errorMessage(error));
     jobLog(`error: ${message}`);
@@ -1261,6 +1503,8 @@ export async function executeJob(deps: ExecutorDeps, repo: RepoConfig, settings:
     await statusAll("error", `ReviewBot error: ${message}`);
     return finish("error", message);
   } finally {
+    // Every status asked for is on GitHub (or given up) before the run counts as done.
+    await statusesPosted();
     if (sampler) clearInterval(sampler);
     deps.remote?.cleanup(run.id);
     // Before the databases go: a server still running would keep its connections open.

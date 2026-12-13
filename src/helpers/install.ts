@@ -305,7 +305,9 @@ try {
   Start-Step ('Limits: ' + $MemoryGB + ' GB, ' + $Cpus + ' cores (WSL up to ' + $wslGB + ' GB, ' + $wslCpus + ' cores)')
   $wslconfig = Join-Path $env:USERPROFILE '.wslconfig'
   $old = ''
-  if (Test-Path $wslconfig) { $old = Get-Content $wslconfig -Raw; if (-not (Test-Path ($wslconfig + '.before-reviewbot'))) { Copy-Item $wslconfig ($wslconfig + '.before-reviewbot') } }
+  # Read and written as UTF-8 (WSL reads it so): a path with letters outside ASCII (a profile folder in
+  # Cyrillic) must come back as it was, never as question marks.
+  if (Test-Path $wslconfig) { $old = [IO.File]::ReadAllText($wslconfig); if (-not (Test-Path ($wslconfig + '.before-reviewbot'))) { Copy-Item $wslconfig ($wslconfig + '.before-reviewbot') } }
   if ($null -eq $old) { $old = '' }
   function Set-Ini([string]$ini, [string]$section, [string]$key, [string]$value) {
     $nl = [Environment]::NewLine
@@ -322,7 +324,7 @@ try {
   $text = Set-Ini $text 'experimental' 'autoMemoryReclaim' 'gradual'
   $text = Set-Ini $text 'experimental' 'sparseVhd' 'true'
   $limitsChanged = ($text.Trim() -ne $old.Trim())
-  if ($limitsChanged) { Set-Content -Path $wslconfig -Value $text -Encoding ASCII; End-Step 'OK' '.wslconfig' } else { End-Step 'OK' 'already so' }
+  if ($limitsChanged) { [IO.File]::WriteAllText($wslconfig, $text, (New-Object Text.UTF8Encoding $false)); End-Step 'OK' '.wslconfig' } else { End-Step 'OK' 'already so' }
 
   # 5. Docker
   Start-Step 'Docker'
@@ -345,12 +347,29 @@ try {
     return $false
   }
   if ((Test-Path $AppDir) -and (Test-Foreign $AppDir)) { $aside = $AppDir + '.untrusted-' + (Get-Date -Format 'yyyyMMddHHmmss'); Rename-Item $AppDir $aside; Write-Log ('Moved ' + $AppDir + ' aside to ' + $aside) }
-  New-Item -ItemType Directory -Force -Path $AppDir | Out-Null
+  # Made closed from its first moment (owner Administrators, only them and SYSTEM on it): no user can
+  # put a file in it between its making and the icacls below.
+  if (-not (Test-Path $AppDir)) {
+    $closed = New-Object Security.AccessControl.DirectorySecurity
+    $closed.SetAccessRuleProtection($true, $false)
+    foreach ($sid in @('S-1-5-32-544', 'S-1-5-18')) { $closed.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $sid), 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))) }
+    $closed.SetOwner((New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'))
+    try { [void][IO.Directory]::CreateDirectory($AppDir, $closed) } catch { New-Item -ItemType Directory -Force -Path $AppDir | Out-Null }
+  }
   # Owned by Administrators, only them and SYSTEM on it (by SID, any language); /L acts on links themselves, never their targets.
   Invoke-Logged { & icacls.exe $AppDir /L /setowner '*S-1-5-32-544' }
   if ($LASTEXITCODE -ne 0) { Fail ('Could not take over ' + $AppDir) }
   Invoke-Logged { & icacls.exe $AppDir /L /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' /grant '*S-1-5-18:(OI)(CI)F' }
   if ($LASTEXITCODE -ne 0) { Fail ('Could not restrict ' + $AppDir) }
+  # Checked again now that it is closed: something put in it meanwhile stops the install.
+  if (Test-Foreign $AppDir) { Fail ('Someone other than an administrator put files in ' + $AppDir + ' while it was being set up.') 'Delete that folder, then run this again.' }
+  # Installed before with Docker Desktop: it stays so. Docker Desktop not answering now (not started yet)
+  # must not put a second ReviewBot in WSL; and one installed in WSL stays there with Docker Desktop running.
+  $installedBefore = $null
+  $installedFile = Join-Path $AppDir 'reviewbot.json'
+  if (Test-Path $installedFile) { try { $installedBefore = (Get-Content $installedFile -Raw | ConvertFrom-Json).desktop } catch { $installedBefore = $null } }
+  if ($installedBefore -eq $true -and -not $desktop) { Fail 'ReviewBot is installed here with Docker Desktop, which does not answer now.' 'Start Docker Desktop, wait until it runs, then run this again.' }
+  if ($installedBefore -eq $false -and $desktop) { $desktop = $false; Write-Log 'Installed before in WSL: it stays there (Docker Desktop runs too).' }
   if ($desktop) {
     $Folder = $AppDir
     $System = 'Windows (Docker Desktop)'
@@ -368,7 +387,13 @@ try {
     }
     # systemd on, in the [boot] section the file may already have (a second one is read unreliably).
     In-Distro 'grep -q ^systemd=true /etc/wsl.conf 2>/dev/null || { grep -q ^.boot. /etc/wsl.conf 2>/dev/null && sed -i ''/^.boot./a systemd=true'' /etc/wsl.conf || printf ''[boot]\nsystemd=true\n'' >> /etc/wsl.conf; }'
-    Invoke-Logged { & wsl.exe --terminate $Distro }
+    # Ubuntu restarts only when systemd does not run in it yet (just switched on): run again, nothing in it
+    # (ReviewBot's running stages, the owner's own programs) is cut off.
+    $init = ((& wsl.exe -d $Distro -u root -- cat /proc/1/comm) -replace [char]0, '' | Out-String).Trim()
+    if ($init -ne 'systemd') {
+      Write-Host '       Ubuntu restarts once so that systemd runs in it.'
+      Invoke-Logged { & wsl.exe --terminate $Distro }
+    }
     Invoke-Logged { & wsl.exe -d $Distro -u root -- sh -c 'command -v docker' }
     if ($LASTEXITCODE -ne 0) {
       if ((Run-Long 'wsl.exe' ('-d ' + $Distro + ' -u root -- sh -c "apt-get update -qq && apt-get install -y -qq curl ca-certificates && curl -fsSL https://get.docker.com | sh"') 'installing Docker Engine') -ne 0) { Fail 'Docker Engine could not be installed in Ubuntu.' 'Check the internet connection, then run the same command again.' }
@@ -564,9 +589,18 @@ $interactive = $true
 try { if ([Console]::IsInputRedirected) { $interactive = $false } } catch { }
 # The main computer's IP address (empty when it is reached by name).
 $mainIp = ''
-if ($Main) { $mainIp = $Main.Substring(0, $Main.LastIndexOf(':')).Trim('[', ']') }
-$ipAddress = $null
-if (-not ($mainIp -match '^[0-9a-fA-F.:]+\z' -and [Net.IPAddress]::TryParse($mainIp, [ref]$ipAddress))) { $mainIp = '' }
+try {
+  if ($Main) {
+    # The port only when there is one: an address without it (443) is taken as it is; an IPv6 one has its brackets.
+    $mainHost = $Main
+    if ($Main -match '^\[.*\]:\d{1,5}\z' -or ($Main -notmatch '\[' -and $Main -match '^[^:]*:\d{1,5}\z')) { $mainHost = $Main.Substring(0, $Main.LastIndexOf(':')) }
+    $mainIp = $mainHost.Trim('[', ']')
+  }
+  $ipAddress = $null
+  if (-not ($mainIp -match '^[0-9a-fA-F.:]+\z' -and [Net.IPAddress]::TryParse($mainIp, [ref]$ipAddress))) { $mainIp = '' }
+} catch {
+  Fail $_.Exception.Message
+}
 # Run again without a console to ask: the start chosen before (in the app) stays.
 $startMode = 'logon'
 $configBefore = Join-Path $AppDir 'reviewbot.json'

@@ -298,8 +298,11 @@ describe("helper mode in the admin API", () => {
     let left = 0;
     const status: HelperRuntimeStatus = { server: KEY.server, paired: true, id: "abcdefabcdef", state: "busy", paused: false, version: "1", wanted: "1", error: "", refused: false,
       capacity: 2, running: [{ repo: "o/r", number: 4, stage: "Tests", startedAt: 1 }], coming: [] };
-    a.attachHelperMode({ status: () => status, leave: () => left++ });
+    expect(a.helperActivity()).toBeNull();
+    const activity = { now: 10, capacity: 2, stages: [{ repo: "o/r", number: 3, stage: "Build", startedAt: 1, endedAt: 2, outcome: "passed" as const }], online: [{ from: 0, to: 10 }] };
+    a.attachHelperMode({ status: () => status, leave: () => left++, activity: () => activity });
     expect(a.helperMode()).toMatchObject({ on: true, paired: true, running: [{ stage: "Tests" }] });
+    expect(a.helperActivity()).toEqual(activity);
     expect(a.helperModeStatus()?.running.length).toBe(1);
     await expect(a.enterHelperMode({ key: encodeHelperKey(KEY) })).rejects.toThrow(/already/);
     expect(a.leaveHelperMode()).toEqual({ ok: true, restarting: true });
@@ -393,13 +396,13 @@ describe("a helper on another version", () => {
     const update = updater.request("update").pending!;
     const check = updaterVersionCheck(updater, "1.2.0-aaa");
     expect(check.seen("1.2.0-bbb")).toBe(false);
-    expect(readFileSync(requestFile, "utf8")).toBe(`${update.id} update\n`);
+    expect(readFileSync(requestFile, "utf8")).toMatch(new RegExp(`^${update.id} update\n\\d+\n$`));
     // The updater handled it (and found nothing newer): the next report asks for a check.
     rmSync(requestFile);
     const status = { updatedAt: new Date().toISOString(), image: "x", state: "idle", current: { id: "", version: "1.2.0-aaa" }, latest: { id: "", version: "1.2.0-aaa" }, lastCheckAt: "", lastCheckOk: true, waitingSince: "", deadline: "", lastError: "", handled: update.id, step: "" };
     writeFileSync(path.join(updaterDir, "status.json"), JSON.stringify(status));
     expect(updater.state().pending).toBeNull();
     expect(check.seen("1.2.0-bbb")).toBe(true);
-    expect(readFileSync(requestFile, "utf8")).toMatch(/^[a-f0-9]{12} check\n$/);
+    expect(readFileSync(requestFile, "utf8")).toMatch(/^[a-f0-9]{12} check\n\d+\n$/);
   });
 });

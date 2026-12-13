@@ -118,6 +118,22 @@ describe("webhook endpoint in the container", () => {
     expect((await deliver(payload, sign(payload))).status).toBe(403);
   });
 
+  it("keeps the admin API and MCP from pull request code on loopback, before the body is read", async () => {
+    const login = () => fetch(`${base}/api/login`, { method: "POST", headers: { "content-type": "application/json", "x-reviewbot": "1" }, body: JSON.stringify({ password: "admin" }) });
+    const mcp = () => fetch(`${base}/mcp`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+    clientUid = RUNNER_UID;
+    // The default password would otherwise give pull request code a full session.
+    expect((await login()).status).toBe(403);
+    expect((await fetch(`${base}/api/session`)).status).toBe(403);
+    expect((await mcp()).status).toBe(403);
+    // Health stays open.
+    expect((await fetch(`${base}/healthz`)).status).toBe(200);
+    // The bot's own user (`docker exec … curl` as root) still gets in.
+    clientUid = BOT_UID;
+    expect((await login()).status).toBe(200);
+    expect((await mcp()).status).toBe(401);
+  });
+
   it("refuses the bot's own user without a running forwarder's signature", async () => {
     clientUid = BOT_UID;
     expect((await deliver(payload, sign(payload, "some-other-secret"))).status).toBe(401);
@@ -198,6 +214,29 @@ describe("forwarders", () => {
     }
   });
 
+  it("a stop waits for the forwarders to exit (each removes its webhook then), within its limit", async () => {
+    const { bot, spawned } = setup({}, ["acme/app", "acme/lib"]);
+    const stopped: string[] = [];
+    for (const [i, s] of spawned.entries()) {
+      Object.assign(s.child, { exitCode: null, signalCode: null, kill: (signal: string) => (stopped.push(`${i}:${signal}`), true) });
+    }
+    let done = false;
+    const stop = bot.shutdown(5_000).then(() => (done = true));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(stopped).toEqual(["0:SIGINT", "1:SIGINT"]);
+    spawned[0].child.emit("exit", 0);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(done).toBe(false);
+    spawned[1].child.emit("exit", 0);
+    await stop;
+    // One that never exits holds the stop only until its limit.
+    const other = setup({}, ["acme/app"]);
+    Object.assign(other.spawned[0].child, { exitCode: null, signalCode: null });
+    const started = Date.now();
+    await other.bot.shutdown(50);
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
   it("get a new random secret per start, never a configured one, and only running forwarders' secrets verify", () => {
     const { bot, spawned } = setup({ REVIEWBOT_WEBHOOK_SECRET: "configured-secret-value" }, ["acme/app", "acme/lib"]);
     expect(spawned).toHaveLength(2);
@@ -233,6 +272,79 @@ describe("forwarders", () => {
       // Once per restart.
       spawned[1].child.stdout!.emit("data", Buffer.from("Forwarding Webhook events from GitHub...\n"));
       expect(scans).toHaveLength(2);
+      scan.mockRestore();
+      void bot.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("one that could not start (an error and no exit) is down: its secret goes, and it is started again with a scan", async () => {
+    vi.useFakeTimers();
+    try {
+      const scans: string[] = [];
+      const scan = vi.spyOn(Bot.prototype as unknown as { catchUpRepo: (repo: string, reason: string) => Promise<void> }, "catchUpRepo").mockImplementation(async (repo, reason) => {
+        scans.push(`${repo}: ${reason}`);
+      });
+      const { bot, spawned } = setup({}, ["acme/app"]);
+      // Spawning failed (EAGAIN): Node sends error (and close), never exit; the child has no pid.
+      spawned[0].child.emit("error", new Error("spawn gh EAGAIN"));
+      spawned[0].child.emit("close", -2);
+      expect(bot.webhookSecrets()).toEqual([]);
+      expect(bot.status().forwarders[0].up).toBe(false);
+      expect(scans).toEqual(["acme/app: forwarder restart"]);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(spawned).toHaveLength(2);
+      expect(bot.webhookSecrets()).toEqual([secretOf(spawned[1].args)]);
+      scan.mockRestore();
+      void bot.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a spawn that throws does not stop the bot: the forwarder is down and started again later", async () => {
+    vi.useFakeTimers();
+    try {
+      const scan = vi.spyOn(Bot.prototype as unknown as { catchUpRepo: (repo: string, reason: string) => Promise<void> }, "catchUpRepo").mockImplementation(async () => undefined);
+      const dir = mkdtempSync(path.join(os.tmpdir(), "rb-fwd-"));
+      writeFileSync(path.join(dir, "config.json"), JSON.stringify({ repos: [{ repo: "acme/app" }] }));
+      const config = new ConfigStore(path.join(dir, "config.json"));
+      let calls = 0;
+      const spawnForwarder = () => {
+        if (++calls === 1) throw new Error("spawn EMFILE");
+        return Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: () => true }) as unknown as ChildProcess;
+      };
+      const bot = new Bot({ ...loadEnv({}), dataDir: dir, workDir: dir }, config, new RunStore(path.join(dir, "runs"), path.join(dir, "logs")), (t) => t, {}, spawnForwarder);
+      expect(() => config.update(() => {})).not.toThrow();
+      expect(bot.status().forwarders[0].up).toBe(false);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(calls).toBe(2);
+      expect(bot.status().forwarders[0].up).toBe(true);
+      scan.mockRestore();
+      void bot.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("one that keeps exiting soon after its start scans only for heads it may have missed, not for heads with an error", async () => {
+    vi.useFakeTimers();
+    try {
+      const scans: string[] = [];
+      const scan = vi
+        .spyOn(Bot.prototype as unknown as { catchUpRepo: (repo: string, reason: string, opts?: { unfinishedOnly?: boolean }) => Promise<void> }, "catchUpRepo")
+        .mockImplementation(async (_repo, reason, opts) => {
+          scans.push(`${reason}${opts?.unfinishedOnly ? " (unfinished only)" : ""}`);
+        });
+      const { bot, spawned } = setup({}, ["acme/app"]);
+      await vi.advanceTimersByTimeAsync(6 * 60_000);
+      // Up for a long time: a full scan.
+      spawned[0].child.emit("exit", 1);
+      await vi.advanceTimersByTimeAsync(10_000);
+      // Down again at once: only the heads it may have missed.
+      spawned[1].child.emit("exit", 1);
+      expect(scans).toEqual(["forwarder restart", "forwarder restart (unfinished only)"]);
       scan.mockRestore();
       void bot.shutdown();
     } finally {

@@ -1,9 +1,9 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import type { Docker } from "../src/updater/docker.js";
-import { DatabaseKeeper, RETRY_MS, serverSpec } from "../src/updater/databases.js";
+import { ABSENT_POLL_MS, DatabaseKeeper, RETRY_MS, serverSpec, STATUS_HEARTBEAT_MS } from "../src/updater/databases.js";
 import { DATABASE_FILES, parseServerStatuses, wantedFile } from "../src/updater/protocol.js";
 
 const PW = "c".repeat(48);
@@ -11,14 +11,20 @@ const PW = "c".repeat(48);
 /** A Docker with one bot container on one network; records what the keeper asks for. */
 function fakeDocker(opts: { image?: boolean; failPull?: boolean } = {}) {
   const calls: string[] = [];
+  const inspected = { count: 0 };
   let image = opts.image ?? false;
   const containers = new Map<string, { Id: string; State: { Running: boolean }; spec?: unknown }>();
   containers.set("reviewbot", { Id: "bot", State: { Running: true } });
   const docker = {
-    inspectImage: async () => (image ? { Id: "sha256:pg", Size: 92_000_000 } : null),
+    inspectImage: async () => {
+      inspected.count++;
+      return image ? { Id: "sha256:pg", Size: 92_000_000 } : null;
+    },
     inspectContainer: async (name: string) => {
+      inspected.count++;
       const c = containers.get(name);
-      return c ? { ...c, Name: name, Config: { Labels: (c.spec as { Labels?: Record<string, string> } | undefined)?.Labels ?? {} }, NetworkSettings: name === "reviewbot" ? { Networks: { reviewbot_default: {} } } : {} } : null;
+      const spec = c?.spec as { Labels?: Record<string, string>; HostConfig?: Record<string, unknown> } | undefined;
+      return c ? { ...c, Name: name, Config: { Labels: spec?.Labels ?? {} }, HostConfig: spec?.HostConfig ?? {}, NetworkSettings: name === "reviewbot" ? { Networks: { reviewbot_default: {} } } : {} } : null;
     },
     pull: async (repo: string, tag: string, _auth: unknown, progress?: (p: unknown) => void) => {
       calls.push(`pull ${repo}:${tag}`);
@@ -40,7 +46,7 @@ function fakeDocker(opts: { image?: boolean; failPull?: boolean } = {}) {
       for (const [name, c] of containers) if (c.Id === id) containers.delete(name);
     },
   };
-  return { docker: docker as unknown as Docker, calls, containers };
+  return { docker: docker as unknown as Docker, calls, containers, inspected };
 }
 
 function setup(docker: Docker) {
@@ -55,7 +61,8 @@ function setup(docker: Docker) {
     await keeper.tick();
     await new Promise((r) => setTimeout(r, 5));
   };
-  return { keeper, want, status, tick, log, advance: (ms: number) => (now += ms) };
+  const statusFile = path.join(dir, DATABASE_FILES.status);
+  return { keeper, want, status, tick, log, statusFile, advance: (ms: number) => (now += ms) };
 }
 
 describe("database keeper (updater side)", () => {
@@ -98,6 +105,46 @@ describe("database keeper (updater side)", () => {
     t.advance(RETRY_MS + 1);
     await t.tick();
     expect(d.calls.filter((c) => c.startsWith("pull"))).toHaveLength(2);
+  });
+
+  it("reports the memory a running server has, so the bot can tell when the setting changed", async () => {
+    const d = fakeDocker({ image: true });
+    const t = setup(d.docker);
+    t.want(true, 2048);
+    await t.tick();
+    expect(t.status()).toMatchObject({ state: "running", memoryMb: 2048 });
+    t.want(true, 4096);
+    t.advance(STATUS_HEARTBEAT_MS);
+    await t.tick();
+    // A running server is not made again for the memory alone: the bot lets it go once no run uses it.
+    expect(d.calls.filter((c) => c.startsWith("create"))).toHaveLength(1);
+    expect(t.status()).toMatchObject({ state: "running", memoryMb: 2048 });
+    t.want(false, 4096);
+    await t.tick();
+    expect(t.status().memoryMb).toBeUndefined();
+  });
+
+  it("writes its status when it changed or as a heartbeat, and seldom asks Docker about a server nobody wants", async () => {
+    const d = fakeDocker();
+    const t = setup(d.docker);
+    await t.tick();
+    expect(d.inspected.count).toBe(2);
+    rmSync(t.statusFile);
+    t.advance(2_000);
+    await t.tick();
+    // Nothing changed: no Docker call, no write.
+    expect(d.inspected.count).toBe(2);
+    expect(existsSync(t.statusFile)).toBe(false);
+    t.advance(STATUS_HEARTBEAT_MS);
+    await t.tick();
+    expect(existsSync(t.statusFile)).toBe(true);
+    t.advance(ABSENT_POLL_MS);
+    await t.tick();
+    expect(d.inspected.count).toBe(4);
+    // What the bot wants changed: at once.
+    t.want(false, 2048);
+    await t.tick();
+    expect(d.inspected.count).toBe(6);
   });
 
   it("the container is fixed: the image, command and mounts come from the code, only the memory from ReviewBot", () => {

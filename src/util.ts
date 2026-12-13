@@ -1,16 +1,32 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
 import path from "node:path";
 
 export function log(message: string): void {
   console.log(`[reviewbot ${new Date().toISOString()}] ${message}`);
 }
 
-/** Writes a file so readers never see half of it (temp file + rename). */
+/**
+ * Writes a file so readers never see half of it (temp file + rename). The data reaches the disk
+ * before the rename, so a power cut leaves the old file or the new one, never an empty one; a
+ * failed write (a full disk) leaves no temp file behind.
+ */
 export function writeFileAtomic(file: string, content: string, mode = 0o600): void {
   mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, content, { mode });
-  renameSync(tmp, file);
+  try {
+    const fd = openSync(tmp, "w", mode);
+    try {
+      const data = Buffer.from(content);
+      for (let at = 0; at < data.length; ) at += writeSync(fd, data, at, data.length - at);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmp, file);
+  } catch (error) {
+    rmSync(tmp, { force: true });
+    throw error;
+  }
 }
 
 /** Terminal escape sequences: colors and cursor moves (CSI), titles and links (OSC), and the short ones. */

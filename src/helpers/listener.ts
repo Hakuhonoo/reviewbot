@@ -35,6 +35,9 @@ export type ListenerDeps = {
 };
 
 const MAX_BODY = 64 * 1024;
+/** How often a job whose file is being sent is kept alive, and how long a send may make no progress. */
+const TOUCH_MS = 10_000;
+const SEND_STALL_MS = 60_000;
 
 function readJson(req: IncomingMessage, limit = MAX_BODY): Promise<unknown> {
   return new Promise((resolve, reject) => {
@@ -70,8 +73,20 @@ export function helperHandler(deps: ListenerDeps) {
   const limiter = deps.limiter ?? new LoginLimiter(10, 15 * 60_000, 100);
   /** A job's file, streamed; a large one teaches the helper's download rate. */
   async function sendFile(res: ServerResponse, helperId: string, jobId: string, kind: "bundle" | "deps" | "changed-files") {
-    // The job stays alive from here on: while its file is still being packed, and while it is sent.
-    const touch = setInterval(() => deps.pool!.touch(helperId, jobId), 10_000);
+    // The job stays alive while its file is still being packed here, and then only while bytes leave:
+    // a helper that stopped reading (asleep, off the network) must not hold its stage for minutes.
+    let sending = false;
+    let written = 0;
+    let stalledSince = Date.now();
+    const touch = setInterval(() => {
+      if (!sending) return deps.pool!.touch(helperId, jobId);
+      const now = res.socket?.bytesWritten ?? written;
+      if (now > written) {
+        written = now;
+        stalledSince = Date.now();
+        deps.pool!.touch(helperId, jobId);
+      } else if (Date.now() - stalledSince >= SEND_STALL_MS) res.destroy();
+    }, TOUCH_MS);
     try {
       let file: string;
       try {
@@ -87,6 +102,9 @@ export function helperHandler(deps: ListenerDeps) {
         return kind === "changed-files" ? (res.writeHead(200, { "content-type": "text/plain" }), res.end("")) : send(res, 404, { error: "Not found" });
       }
       res.writeHead(200, { "content-type": "application/octet-stream", "content-length": String(size), "cache-control": "no-store" });
+      written = res.socket?.bytesWritten ?? 0;
+      stalledSince = Date.now();
+      sending = true;
       const started = Date.now();
       await pipeline(createReadStream(file), res);
       deps.measured?.(helperId, size, Date.now() - started);
@@ -98,25 +116,31 @@ export function helperHandler(deps: ListenerDeps) {
   }
 
   return async (req: IncomingMessage, res: ServerResponse) => {
-    const url = new URL(req.url ?? "/", "https://reviewbot");
     const address = req.socket.remoteAddress ?? "unknown";
     try {
+      // A request-target that is not a URL (`//[`) is a bad request, never an exception out of here.
+      const url = new URL(req.url ?? "/", "https://reviewbot");
       const fileRoute = /^\/helper\/v1\/jobs\/([a-f0-9]{16})\/(bundle|deps|changed-files)$/.exec(url.pathname);
       if (req.method !== "POST" && !(req.method === "GET" && fileRoute)) return send(res, 404, { error: "Not found" });
       // helpers.json could not be read: every helper is told to wait (it keeps its token), nothing pairs.
       if (deps.store.unavailable) return send(res, 503, { error: "ReviewBot cannot read its list of helpers right now; it keeps trying" });
       if (url.pathname === `${HELPER_API}/pair`) {
-        const wait = limiter.retryAfter(address);
-        if (wait > 0) return send(res, 429, { error: `Too many failed pairings; try again in ${Math.ceil(wait / 60_000)} min` });
-        const parsed = pairRequestSchema.safeParse(await readJson(req));
-        if (!parsed.success) return send(res, 400, { error: "Not a pairing request" });
+        // The attempt counts from before its body is read: many slow requests at once cannot all get through.
+        const wait = limiter.begin(address);
+        if (wait > 0) return send(res, 429, { error: `Too many failed pairings; try again in ${Math.max(1, Math.ceil(wait / 60_000))} min` });
+        let ok = false;
         try {
-          const paired = deps.store.pair(parsed.data, address);
-          limiter.succeed(address);
-          return send(res, 200, paired);
-        } catch (error) {
-          limiter.fail(address);
-          return send(res, 403, { error: errorMessage(error) });
+          const parsed = pairRequestSchema.safeParse(await readJson(req));
+          if (!parsed.success) return send(res, 400, { error: "Not a pairing request" });
+          try {
+            const paired = deps.store.pair(parsed.data, address);
+            ok = true;
+            return send(res, 200, paired);
+          } catch (error) {
+            return send(res, 403, { error: errorMessage(error) });
+          }
+        } finally {
+          limiter.end(address, ok);
         }
       }
       // Not limited like pairing: a token is 256 random bits, nothing to guess within any number of tries.
@@ -176,7 +200,14 @@ export function helperHandler(deps: ListenerDeps) {
 }
 
 export function startHelperListener(deps: ListenerDeps, port: number, host = "0.0.0.0", onError?: (error: Error) => void): Server {
-  const server = createServer({ key: deps.tls.key, cert: deps.tls.cert, minVersion: "TLSv1.2" }, helperHandler(deps));
+  const handler = helperHandler(deps);
+  // Nothing a request does may end the process: whatever escapes the handler answers this request only.
+  const server = createServer({ key: deps.tls.key, cert: deps.tls.cert, minVersion: "TLSv1.2" }, (req, res) => {
+    handler(req, res).catch((error: unknown) => {
+      if (!res.headersSent) send(res, 400, { error: errorMessage(error) });
+      else res.destroy();
+    });
+  });
   server.on("tlsClientError", () => undefined);
   // An optional port must never take ReviewBot down: a port in use (or any listen error) turns helpers off.
   server.on("error", (error) => {

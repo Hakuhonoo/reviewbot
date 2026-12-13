@@ -14,6 +14,16 @@ export const CODE_TTL_MS = 15 * 60_000;
 /** Codes waiting at once; the oldest goes first. */
 const MAX_CODES = 10;
 export const MAX_HELPERS = 50;
+/** How long the online journal keeps a helper's sessions (helpers-online.json). */
+/**
+ * A helper paired this long ago that never reported is let go: its answer to the pairing was lost
+ * (the connection broke after the pairing here), so nobody has its token; it only took a name and a place.
+ */
+export const ORPHAN_MS = 30 * 60_000;
+export const ONLINE_KEEP_MS = 7 * 24 * 3600_000;
+
+/** A stretch a helper was online: from its first report until its last one (`to` left out: still online). */
+export type OnlineSession = { from: number; to?: number };
 
 type Stored = {
   id: string;
@@ -107,6 +117,14 @@ export class HelperStore extends EventEmitter {
    * and the file stays for the owner to fix.
    */
   unavailable: string | null = null;
+  /**
+   * When each helper was online over the last ONLINE_KEEP_MS, kept in helpers-online.json next to
+   * helpers.json. Written only when a helper comes online or goes offline, never at each report.
+   * `onlineFrom`: when the journal began (before it nothing is known).
+   */
+  private online: Record<string, OnlineSession[]> = {};
+  private onlineFrom = 0;
+  private readonly onlineFile: string | null;
 
   constructor(
     private readonly file: string | null,
@@ -114,7 +132,86 @@ export class HelperStore extends EventEmitter {
   ) {
     super();
     this.setMaxListeners(100);
+    this.onlineFile = file ? file.replace(/(\.json)?$/, "-online.json") : null;
     if (file) this.load(file);
+    this.loadOnline();
+  }
+
+  private loadOnline() {
+    this.onlineFrom = this.now();
+    if (!this.onlineFile) return;
+    try {
+      const read = readJson<{ from?: unknown; helpers?: unknown }>(this.onlineFile);
+      if (!read || typeof read !== "object") return;
+      if (typeof read.from === "number" && Number.isFinite(read.from) && read.from <= this.now()) this.onlineFrom = read.from;
+      const helpers = read.helpers && typeof read.helpers === "object" ? (read.helpers as Record<string, unknown>) : {};
+      const num = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+      for (const h of this.helpers) {
+        const list = Array.isArray(helpers[h.id]) ? (helpers[h.id] as unknown[]) : [];
+        const lastSeen = Date.parse(h.lastSeenAt);
+        this.online[h.id] = list
+          .filter((x): x is OnlineSession => !!x && typeof x === "object" && num((x as OnlineSession).from) && ((x as OnlineSession).to === undefined || num((x as OnlineSession).to)))
+          // One still open was cut short by a restart: it ended at its last report the file kept (written once a minute).
+          .map((x) => ({ from: x.from, to: x.to ?? Math.max(x.from, Number.isFinite(lastSeen) ? lastSeen : x.from) }));
+      }
+    } catch (error) {
+      // Only a picture of the past: a broken file starts a new journal.
+      log(`${this.onlineFile} could not be read (${errorMessage(error)}): the helpers' online journal starts again`);
+    }
+  }
+
+  private saveOnline() {
+    if (!this.onlineFile) return;
+    const keepFrom = this.now() - ONLINE_KEEP_MS;
+    for (const id of Object.keys(this.online)) this.online[id] = this.online[id].filter((x) => x.to === undefined || x.to > keepFrom);
+    this.onlineFrom = Math.max(this.onlineFrom, Math.min(keepFrom, this.now()));
+    try {
+      writeFileAtomic(this.onlineFile, `${JSON.stringify({ from: this.onlineFrom, helpers: this.online })}\n`, 0o600);
+    } catch (error) {
+      log(`could not keep the helpers' online journal: ${errorMessage(error)}`);
+    }
+  }
+
+  /** Opens a session at a report of a helper that was not online, closing a stale one at its last report. */
+  private markOnline(id: string, lastAt: number | undefined) {
+    const list = (this.online[id] ??= []);
+    const open = list.at(-1);
+    if (open && open.to === undefined) {
+      if (lastAt !== undefined && this.now() - lastAt <= HELPER_STALE_MS) return;
+      open.to = Math.max(open.from, lastAt ?? open.from);
+    }
+    list.push({ from: this.now() });
+    this.saveOnline();
+  }
+
+  /** Closes the sessions of the helpers that stopped reporting, at their last report. */
+  checkOnline(): void {
+    let changed = false;
+    for (const [id, list] of Object.entries(this.online)) {
+      const open = list.at(-1);
+      if (!open || open.to !== undefined) continue;
+      const at = this.live.get(id)?.at;
+      if (at !== undefined && this.now() - at <= HELPER_STALE_MS) continue;
+      open.to = Math.max(open.from, at ?? open.from);
+      changed = true;
+    }
+    if (changed) this.saveOnline();
+  }
+
+  /**
+   * When each helper was online since `since` (`to` null: online now), and from when the journal
+   * knows (`from`; earlier is unknown, not offline).
+   */
+  onlineSince(since: number): { from: number; helpers: Record<string, { from: number; to: number | null }[]> } {
+    const helpers: Record<string, { from: number; to: number | null }[]> = {};
+    for (const h of this.helpers) {
+      const at = this.live.get(h.id)?.at;
+      const stale = at === undefined || this.now() - at > HELPER_STALE_MS;
+      helpers[h.id] = (this.online[h.id] ?? [])
+        .map((x) => ({ from: x.from, to: x.to ?? (stale ? Math.max(x.from, at ?? x.from) : null) }))
+        .filter((x) => x.to === null || x.to > since);
+    }
+    return { from: this.onlineFrom, helpers };
   }
 
   private load(file: string) {
@@ -162,6 +259,7 @@ export class HelperStore extends EventEmitter {
     const raw = normalizeCode(request.code);
     const code = this.codes.get(raw);
     if (!code) throw new Error("This pairing code is not valid or has expired: make a new one in the admin UI (Helpers → Add helper)");
+    this.dropOrphans();
     if (this.helpers.length >= MAX_HELPERS) throw new Error(`At most ${MAX_HELPERS} helpers can be paired`);
     this.codes.delete(raw);
     const id = randomBytes(6).toString("hex");
@@ -184,6 +282,19 @@ export class HelperStore extends EventEmitter {
     return { id, token };
   }
 
+  /** Lets go the helpers paired more than ORPHAN_MS ago that never reported (src/helpers/store.ts ORPHAN_MS). */
+  dropOrphans(): void {
+    if (this.unavailable) return;
+    for (const h of this.helpers.filter((x) => x.version === "" && !this.live.has(x.id) && this.now() - Date.parse(x.createdAt) > ORPHAN_MS)) {
+      try {
+        this.remove(h.id);
+        log(`helper ${h.name} (${h.id}) let go: it never reported since it was paired (its answer was probably lost)`);
+      } catch (error) {
+        log(`helper ${h.name} (${h.id}) could not be let go: ${errorMessage(error)}`);
+      }
+    }
+  }
+
   /** The helper a token belongs to, or null. */
   verify(token: string | undefined): string | null {
     if (!token) return null;
@@ -200,6 +311,7 @@ export class HelperStore extends EventEmitter {
     if (!h) throw new Error("This helper is not paired any more");
     const before = this.live.get(id);
     this.live.set(id, { state: beat.state, update: beat.update, at: this.now(), address });
+    this.markOnline(id, before?.at);
     const external = h.external || isPublicAddress(address);
     const changed = h.version !== beat.version || JSON.stringify(h.info) !== JSON.stringify(beat.info) || h.external !== external;
     // The file keeps the last report, written when something in it changed or once a minute.
@@ -266,7 +378,9 @@ export class HelperStore extends EventEmitter {
   watchStale(everyMs = 5_000): void {
     let online = "";
     const timer = setInterval(() => {
+      this.dropOrphans();
       const now = this.helpers.filter((h) => this.now() - (this.live.get(h.id)?.at ?? -Infinity) <= HELPER_STALE_MS).map((h) => h.id).join(",");
+      this.checkOnline();
       if (now !== online) {
         online = now;
         this.emit("change");
@@ -303,6 +417,8 @@ export class HelperStore extends EventEmitter {
       throw error;
     }
     this.live.delete(id);
+    delete this.online[id];
+    this.saveOnline();
     this.emit("removed", id);
   }
 

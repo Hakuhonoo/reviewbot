@@ -324,15 +324,19 @@ export type RecreateOptions = {
   stopSeconds: number;
   sleep: (ms: number) => Promise<void>;
   now: () => number;
-  /** Hears each step, for the admin UI; also called every poll while waiting for the new container. */
+  /** Hears each step, for the admin UI; also called every poll while waiting for the new container. Its errors are ignored. */
   progress?: (step: string) => void;
+  /** Hears what went wrong after the switch succeeded (the old container could not be removed). */
+  warn?: (text: string) => void;
 };
 
 /**
  * Replaces the container `name` with a copy on `image`. The old one is stopped and kept under
- * `<name>-previous` until the new one is healthy; if it is not (or anything fails), the new one is
- * removed and the old one is started again: under its name, or under `<name>-previous` when the
- * name cannot be given back. Throws after such a rollback.
+ * `<name>-previous` until the new one is healthy; if it is not (or anything fails, its stop
+ * included), the new one is removed and the old one is started again: under its name, or under
+ * `<name>-previous` when the name cannot be given back. Throws after such a rollback. Once the new
+ * one answers the switch has succeeded: an old container that cannot be removed is only a warning
+ * (the next switch removes it, and so does the updater's recovery, see UpdaterDaemon.recover).
  */
 export async function recreate(docker: Docker, name: string, image: string, options: RecreateOptions): Promise<void> {
   const old = await docker.inspectContainer(name);
@@ -341,12 +345,20 @@ export async function recreate(docker: Docker, name: string, image: string, opti
   const backup = `${name}-previous`;
   const stale = await docker.inspectContainer(backup);
   if (stale) await docker.remove(stale.Id);
-  const progress = options.progress ?? (() => undefined);
-  progress("stopping the running version");
-  await docker.stop(old.Id, options.stopSeconds);
+  // Telling the step must never keep the rollback from running (a full disk fails the status write).
+  const progress = (step: string) => {
+    try {
+      options.progress?.(step);
+    } catch {
+      // The step is only shown.
+    }
+  };
   let renamed = false;
   let created = "";
   try {
+    progress("stopping the running version");
+    // Inside the try: a stop that fails (or times out) after Docker stopped it still ends in a start.
+    await docker.stop(old.Id, options.stopSeconds);
     await docker.rename(old.Id, backup);
     renamed = true;
     progress("starting the new version");
@@ -366,7 +378,8 @@ export async function recreate(docker: Docker, name: string, image: string, opti
       await options.sleep(2000);
     }
   } catch (error) {
-    // Each step on its own: whatever fails, the old container is started again.
+    // Each step on its own: whatever fails, the old container is started again (a start of one
+    // that still runs is harmless: Docker answers 304).
     progress("the new version did not come up: starting the previous one again");
     if (created) await docker.remove(created).catch(() => undefined);
     if (renamed) await docker.rename(old.Id, name).catch(() => undefined);
@@ -377,5 +390,9 @@ export async function recreate(docker: Docker, name: string, image: string, opti
     }
     throw error;
   }
-  await docker.remove(old.Id);
+  try {
+    await docker.remove(old.Id);
+  } catch (error) {
+    options.warn?.(`the new version runs, but the previous container ${backup} could not be removed: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }

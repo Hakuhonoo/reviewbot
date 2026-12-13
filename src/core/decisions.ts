@@ -10,6 +10,11 @@ export const statusContext = (stageId: string) => `${STATUS_PREFIX}${stageId}`;
 
 /** Pull request actions that mean "there is a new head to check". */
 const HANDLED_ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review"]);
+/**
+ * Pull request actions after which there is nothing to check: read too, so the pull request leaves
+ * the queue and its running check stops (the summary is not eligible).
+ */
+const WITHDRAWN_ACTIONS = new Set(["closed", "converted_to_draft"]);
 
 /**
  * `edited` counts only when the base branch changed: a pull request opened against another branch
@@ -28,6 +33,8 @@ export type PullRequestSummary = {
   labels: string[];
   title?: string;
   author?: string;
+  /** Known only when read from the pull request itself (not in a list): whether it was merged. */
+  merged?: boolean;
 };
 
 /**
@@ -65,15 +72,15 @@ type PullRequestEvent = {
 export function pullRequestFromEvent(eventName: string | undefined, payload: unknown): PullRequestSummary | null {
   if (eventName !== "pull_request" || !payload || typeof payload !== "object") return null;
   const event = payload as PullRequestEvent;
-  if (!event.action || !(HANDLED_ACTIONS.has(event.action) || isBaseChange(event))) return null;
+  if (!event.action || !(HANDLED_ACTIONS.has(event.action) || WITHDRAWN_ACTIONS.has(event.action) || isBaseChange(event))) return null;
   const pr = event.pull_request;
   const repo = event.repository?.full_name ?? pr?.base?.repo?.full_name;
   if (!pr?.number || !pr.head?.sha || !repo) return null;
   return {
     repo,
     number: pr.number,
-    state: pr.state ?? "open",
-    draft: !!pr.draft,
+    state: event.action === "closed" ? "closed" : (pr.state ?? "open"),
+    draft: event.action === "converted_to_draft" || !!pr.draft,
     headSha: pr.head.sha,
     headRepo: pr.head.repo?.full_name ?? null,
     baseRef: pr.base?.ref ?? "",
@@ -105,6 +112,12 @@ export type MergeInput = {
   doNotMergeLabel: string;
 };
 
+/** GitHub label names are case-insensitive: "Do-Not-Merge" on the pull request is the configured "do-not-merge". */
+export function hasLabel(labels: readonly string[], label: string): boolean {
+  const wanted = label.trim().toLowerCase();
+  return !!wanted && labels.some((l) => l.trim().toLowerCase() === wanted);
+}
+
 export type MergeOutcome = { merge: boolean; reason: string; recheck?: boolean };
 
 /**
@@ -117,7 +130,7 @@ export function mergeDecision(input: MergeInput): MergeOutcome {
   if (failed.length) return { merge: false, reason: `${failed.map((s) => s.id).join(", ")} did not pass` };
   if (!isEligiblePullRequest(input.current, input.repo, input.baseBranch)) return { merge: false, reason: "pull request is no longer open and ready" };
   if (input.current.headSha !== input.checkedSha) return { merge: false, reason: "new commits were pushed after the check" };
-  if (input.doNotMergeLabel && input.current.labels.includes(input.doNotMergeLabel)) return { merge: false, reason: `labelled ${input.doNotMergeLabel}` };
+  if (hasLabel(input.current.labels, input.doNotMergeLabel)) return { merge: false, reason: `labelled ${input.doNotMergeLabel}` };
   if (input.currentBaseSha !== input.checkedBaseSha) return { merge: false, reason: `${input.baseBranch} moved since the check`, recheck: true };
   return { merge: true, reason: "every stage passed on the current base" };
 }
@@ -131,7 +144,7 @@ export function gateChecks(input: MergeInput) {
     stagesPassed: input.stages.length > 0 && input.stages.every((s) => s.state === "success"),
     open: isEligiblePullRequest(input.current, input.repo, input.baseBranch),
     headUnchanged: input.current.headSha === input.checkedSha,
-    noLabel: !(input.doNotMergeLabel && input.current.labels.includes(input.doNotMergeLabel)),
+    noLabel: !hasLabel(input.current.labels, input.doNotMergeLabel),
     baseUnchanged: input.currentBaseSha === input.checkedBaseSha,
   };
 }

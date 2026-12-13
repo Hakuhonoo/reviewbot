@@ -1,5 +1,5 @@
 import { errorMessage, log, readJson, writeFileAtomic } from "../util.js";
-import { clampAlpha, coreSlowdown, median } from "./shards.js";
+import { clampAlpha, coreSlowdown, MAX_FILE_MS, median } from "./shards.js";
 
 /**
  * What stages split into shards (src/core/shards.ts) plan with, learned from their successful
@@ -29,6 +29,8 @@ const MAX_FILES = 20_000;
  * base, deleted tests, its own list command) must not wipe what the others learned.
  */
 const FORGET_MS = 30 * 24 * 3600_000;
+/** How old a file's seen time gets before a list that printed it saves it again. */
+const SEEN_STEP_MS = 24 * 3600_000;
 /** Points needed before a place's alpha is fitted from them (before: the one fitted here, else 1). */
 export const MIN_ALPHA_POINTS = 5;
 /** A shard busy on this share of its cores (REVIEWBOT_SHARD_CPUS) or more is held back by them. */
@@ -101,12 +103,12 @@ export class ShardStats {
       // under the older crowd model stay: the cores model refines them run by run.
       const quiet = v.quiet === true;
       const files = dict<number>();
-      if (quiet && v.files && typeof v.files === "object") for (const [f, ms] of Object.entries(v.files as Record<string, unknown>)) if (typeof ms === "number" && Number.isFinite(ms) && ms >= 0) files[f] = ms;
+      if (quiet && v.files && typeof v.files === "object") for (const [f, ms] of Object.entries(v.files as Record<string, unknown>)) if (typeof ms === "number" && Number.isFinite(ms) && ms >= 0 && ms <= MAX_FILE_MS) files[f] = ms;
       // Kept before `hereMs` was: the helpers' factors were measured against times derived from those
       // same factors (they only repeated themselves), so they and their slowdown points are learned again.
       const anchored = !!v.hereMs && typeof v.hereMs === "object";
       const hereMs = dict<number>();
-      if (anchored) for (const [f, ms] of Object.entries(v.hereMs as Record<string, unknown>)) if (Object.hasOwn(files, f) && typeof ms === "number" && Number.isFinite(ms) && ms >= 0) hereMs[f] = ms;
+      if (anchored) for (const [f, ms] of Object.entries(v.hereMs as Record<string, unknown>)) if (Object.hasOwn(files, f) && typeof ms === "number" && Number.isFinite(ms) && ms >= 0 && ms <= MAX_FILE_MS) hereMs[f] = ms;
       const seenStored = v.seen && typeof v.seen === "object" ? (v.seen as Record<string, unknown>) : {};
       const seen = dict<number>();
       // A file kept from before `seen` counts as seen now.
@@ -177,14 +179,44 @@ export class ShardStats {
   listed(key: string, files: readonly string[], now = Date.now()): void {
     const stage = this.stages[key];
     if (!stage) return;
-    for (const f of files) if (Object.hasOwn(stage.files, f)) stage.seen[f] = now;
+    // Written only when something is forgotten or a file was last seen a day ago or more: a seen
+    // time only matters at the scale of FORGET_MS, and the file is rewritten whole.
+    let changed = false;
+    for (const f of files)
+      if (Object.hasOwn(stage.files, f)) {
+        if (now - (stage.seen[f] ?? 0) >= SEEN_STEP_MS) changed = true;
+        stage.seen[f] = now;
+      }
     for (const name of Object.keys(stage.files))
       if (now - (stage.seen[name] ?? now) > FORGET_MS) {
         delete stage.files[name];
         delete stage.hereMs[name];
         delete stage.seen[name];
+        changed = true;
       }
-    this.save();
+    if (changed) this.save();
+  }
+
+  /** Forgets the stages whose key `drop` matches (a deleted stage or repository). */
+  forgetStages(drop: (key: string) => boolean): void {
+    let changed = false;
+    for (const key of Object.keys(this.stages))
+      if (drop(key)) {
+        delete this.stages[key];
+        changed = true;
+      }
+    if (changed) this.save();
+  }
+
+  /** Forgets what was learned at a place (a removed helper) in every stage. */
+  forgetPlace(place: PlaceKey): void {
+    let changed = false;
+    for (const stage of Object.values(this.stages))
+      if (Object.hasOwn(stage.places, place)) {
+        delete stage.places[place];
+        changed = true;
+      }
+    if (changed) this.save();
   }
 
   /**
@@ -217,6 +249,7 @@ export class ShardStats {
   ): void {
     const stage = this.stage(key);
     const p = (stage.places[place] ??= { setupMs: [], sendMs: [], factor: [], wants: [], points: [] });
+    const fileMs = trustedTimes(shard);
     if (shard.setupMs !== null && shard.setupMs >= 0) p.setupMs = [...p.setupMs, Math.round(shard.setupMs)].slice(-KEEP);
     if (shard.sendMs !== null && shard.sendMs >= 0) p.sendMs = [...p.sendMs, Math.round(shard.sendMs)].slice(-KEEP);
     const cores = shard.cores && shard.cores > 0 ? shard.cores : null;
@@ -229,7 +262,7 @@ export class ShardStats {
       Object.hasOwn(stage.hereMs, file) ? stage.hereMs[file] : place === "here" && Object.hasOwn(stage.files, file) ? stage.files[file] : null;
     let there = 0;
     let here = 0;
-    for (const [file, ms] of shard.fileMs) {
+    for (const [file, ms] of fileMs) {
       const h = hereOf(file);
       if (h === null) continue;
       there += ms;
@@ -257,9 +290,10 @@ export class ShardStats {
     }
     const factor = (factorNow() ?? 1) * slowdown;
     const blend = (times: Record<string, number>, file: string, ms: number) => {
-      times[file] = Object.hasOwn(times, file) ? Math.round(times[file] * (1 - FILE_WEIGHT) + ms * FILE_WEIGHT) : Math.round(ms);
+      // At least 1 ms: a time of 0 (a report without times) would make the whole suite take nothing.
+      times[file] = Math.max(1, Object.hasOwn(times, file) ? Math.round(times[file] * (1 - FILE_WEIGHT) + ms * FILE_WEIGHT) : Math.round(ms));
     };
-    for (const [file, ms] of shard.fileMs) {
+    for (const [file, ms] of fileMs) {
       blend(stage.files, file, ms / factor);
       if (place === "here") blend(stage.hereMs, file, ms / factor);
       stage.seen[file] = Date.now();
@@ -274,6 +308,23 @@ export class ShardStats {
       }
     this.save();
   }
+}
+
+/**
+ * The file times of a shard's report that can be learned. Pull request code writes the report:
+ * when one of its times is not finite or above MAX_FILE_MS, or they add up to more than its tests
+ * could have taken (their duration on every core of the computer, twice over), none of them is learned.
+ */
+function trustedTimes(shard: { fileMs: ReadonlyMap<string, number>; testsMs?: number | null; cpus?: number | null; cores?: number }): Map<string, number> {
+  const times = new Map(shard.fileMs);
+  if ([...times.values()].some((ms) => !Number.isFinite(ms) || ms < 0 || ms > MAX_FILE_MS)) return new Map();
+  // The computer's cores, not only the shard's share of them: a runner may use more workers.
+  const cores = Math.max(shard.cpus ?? 0, shard.cores ?? 0);
+  if (shard.testsMs && shard.testsMs > 0 && cores > 0) {
+    const sum = [...times.values()].reduce((a, b) => a + b, 0);
+    if (sum > shard.testsMs * cores * 2) return new Map();
+  }
+  return times;
 }
 
 /** The one store of this ReviewBot process (loaded in main.ts). */

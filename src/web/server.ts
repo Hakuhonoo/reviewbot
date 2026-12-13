@@ -1,12 +1,14 @@
-import { readFileSync, existsSync } from "node:fs";
+import { createReadStream, readFileSync, existsSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import path from "node:path";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { RUN_FILTER_STATUSES, type Admin } from "../admin.js";
 import type { RunFilterStatus } from "../core/runs.js";
 import { pullRequestFromEvent, verifySignature } from "../core/decisions.js";
 import type { Env } from "../env.js";
-import { errorMessage, log } from "../util.js";
+import { errorMessage, log, stripAnsi } from "../util.js";
 import type { LoginLimiter, PasswordStore, Sessions } from "./auth.js";
 import { handleMcp } from "./mcp.js";
 import { readSocketTables, socketOwner } from "./peer.js";
@@ -14,6 +16,29 @@ import type { TokenStore } from "./tokens.js";
 
 const PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../public");
 const COOKIE = "reviewbot_session";
+/** Bytes an event stream may hold unsent before the client counts as gone (it connects again). */
+const SSE_MAX_BUFFERED = 8 * 1024 * 1024;
+
+type LogEntry = { runId: string; stream: string; text: string };
+const logEnds = new WeakMap<LogEntry, number | null>();
+
+/**
+ * Where a live log piece ends in its file, in bytes. The runs append the piece and publish it in one
+ * synchronous step, so the file's size now is exactly that end. The page compares it with the size the
+ * loaded tail reports, to add only what the tail does not hold. Measured once for all connections.
+ */
+function logEnd(admin: Admin, entry: LogEntry): number | null {
+  let end = logEnds.get(entry);
+  if (end === undefined) {
+    try {
+      end = statSync(admin.runs.logFile(entry.runId, entry.stream)).size;
+    } catch {
+      end = null;
+    }
+    logEnds.set(entry, end);
+  }
+  return end;
+}
 const STATIC: Record<string, string> = {
   "/": "index.html",
   "/app.js": "app.js",
@@ -58,19 +83,44 @@ function send(res: ServerResponse, status: number, body: unknown, headers: Recor
   res.end(text);
 }
 
+/** Bytes of a refused body read and dropped so its sender gets the 413; past this the connection is cut. */
+const DISCARD_MAX = 64 * 1024 * 1024;
+
+/**
+ * Reads and drops the rest of a refused body: a connection closed while the client still sends is
+ * reset, and the client sees a network error instead of the answer.
+ */
+function discardBody(req: IncomingMessage) {
+  let dropped = 0;
+  req.on("data", (c: Buffer) => {
+    dropped += c.length;
+    if (dropped > DISCARD_MAX) req.destroy();
+  });
+  req.resume();
+}
+
+/** A body over the limit is refused with 413 and not kept. */
 function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
+    const tooLarge = () => new HttpError(413, "Request body too large");
+    if (Number(req.headers["content-length"]) > limit) {
+      discardBody(req);
+      return reject(tooLarge());
+    }
     const chunks: Buffer[] = [];
     let size = 0;
-    req.on("data", (c: Buffer) => {
+    const onData = (c: Buffer) => {
       size += c.length;
       if (size > limit) {
-        reject(new HttpError(413, "Request body too large"));
-        req.destroy();
+        req.off("data", onData);
+        chunks.length = 0;
+        discardBody(req);
+        reject(tooLarge());
         return;
       }
       chunks.push(c);
-    });
+    };
+    req.on("data", onData);
     req.on("end", () => resolve(Buffer.concat(chunks)));
     req.on("error", reject);
   });
@@ -93,7 +143,14 @@ function cookies(req: IncomingMessage): Record<string, string> {
   const out: Record<string, string> = {};
   for (const part of (req.headers.cookie ?? "").split(";")) {
     const [k, ...v] = part.trim().split("=");
-    if (k) out[k] = decodeURIComponent(v.join("="));
+    if (!k) continue;
+    // Other sites on the same host (cookies ignore the port) may set values that are not valid
+    // percent-encoding: skip those rather than refuse every request.
+    try {
+      out[k] = decodeURIComponent(v.join("="));
+    } catch {
+      // Not ours: the session cookie is base64url.
+    }
   }
   return out;
 }
@@ -120,13 +177,29 @@ const isLoopback = (addr: string | undefined) => !!addr && (addr === "127.0.0.1"
  * privileges (local dev) nothing runs as another user, and loopback is enough.
  */
 function forwarderConnection(env: Env, req: IncomingMessage, tables: () => string[]): boolean {
+  if (!isLoopback(req.socket.remoteAddress)) return false;
+  return !env.dropPrivileges || botsOwnSocket(req, tables);
+}
+
+/** Whether the client socket of a loopback connection belongs to the bot's own user (root when `dropPrivileges`). */
+function botsOwnSocket(req: IncomingMessage, tables: () => string[]): boolean {
   const { remoteAddress, remotePort, localAddress, localPort } = req.socket;
-  if (!isLoopback(remoteAddress)) return false;
-  if (!env.dropPrivileges) return true;
   if (!remoteAddress || !remotePort || !localAddress || !localPort) return false;
   const owner = socketOwner(tables(), { client: { address: remoteAddress, port: remotePort }, server: { address: localAddress, port: localPort } });
-  // dropPrivileges means the bot runs as root.
   return owner !== null && owner === (process.getuid?.() ?? 0);
+}
+
+/**
+ * Whether a request may reach the admin API and MCP. The admin's browser and MCP clients come
+ * through the published port (the bridge's address, not loopback). A loopback connection in the
+ * container can be pull request code (`runner`) or an AI reviewer's tools (`reviewer`), which could
+ * otherwise log in with the default password or guess one: it must be the bot's own user (`docker
+ * exec … curl` runs as root and still works). Without dropped privileges (local dev) nothing runs as
+ * another user.
+ */
+function adminConnection(env: Env, req: IncomingMessage, tables: () => string[]): boolean {
+  if (!env.dropPrivileges || !isLoopback(req.socket.remoteAddress)) return true;
+  return botsOwnSocket(req, tables);
 }
 
 export function startWebServer(deps: WebDeps): Server {
@@ -168,6 +241,9 @@ export function startWebServer(deps: WebDeps): Server {
     }
 
     if (pathname === "/webhook" && method === "POST") return webhook(req, res);
+
+    // Checked before anything is read: pull request code on loopback gets no further than this.
+    if ((pathname === "/mcp" || pathname.startsWith("/api/")) && !adminConnection(env, req, socketTables)) return send(res, 403, { error: "Forbidden" });
 
     if (pathname === "/mcp") {
       const auth = req.headers.authorization ?? "";
@@ -217,14 +293,20 @@ export function startWebServer(deps: WebDeps): Server {
       return send(res, 200, { authenticated: sessions.valid(sessionId), defaultPassword: passwords.isDefault(), version: env.version });
     }
     if (route === "/login" && method === "POST") {
-      const wait = limiter.retryAfter(client);
-      if (wait > 0) return send(res, 429, { error: `Too many failed logins; try again in ${Math.ceil(wait / 60_000)} min` }, { "retry-after": String(Math.ceil(wait / 1000)) });
+      const tooMany = (wait: number) =>
+        send(res, 429, { error: `Too many failed logins; try again in ${wait < 60_000 ? `${Math.ceil(wait / 1000)} s` : `${Math.ceil(wait / 60_000)} min`}` }, { "retry-after": String(Math.ceil(wait / 1000)) });
+      if (limiter.retryAfter(client) > 0) return tooMany(limiter.retryAfter(client));
       const { password } = await readJsonBody(req);
-      if (typeof password !== "string" || !(await passwords.verify(password))) {
-        limiter.fail(client);
-        return send(res, 401, { error: "Wrong password" });
+      // Counted from here, with no await before it: parallel attempts cannot all pass the check.
+      const wait = limiter.begin(client);
+      if (wait > 0) return tooMany(wait);
+      let ok = false;
+      try {
+        ok = typeof password === "string" && (await passwords.verify(password));
+      } finally {
+        limiter.end(client, ok);
       }
-      limiter.succeed(client);
+      if (!ok) return send(res, 401, { error: "Wrong password" });
       sessions.destroy(sessionId);
       return send(res, 200, { ok: true, defaultPassword: passwords.isDefault() }, { "set-cookie": sessionCookie(req, sessions.create(), 7 * 24 * 3600) });
     }
@@ -237,12 +319,15 @@ export function startWebServer(deps: WebDeps): Server {
 
     if (route === "/password" && method === "POST") {
       const { current, next } = await readJsonBody(req);
-      const wait = limiter.retryAfter(client);
+      const wait = limiter.begin(client);
       if (wait > 0) throw new HttpError(429, "Too many failed attempts; try again later");
-      if (typeof current !== "string" || !(await passwords.verify(current))) {
-        limiter.fail(client);
-        throw new HttpError(403, "The current password is wrong");
+      let ok = false;
+      try {
+        ok = typeof current === "string" && (await passwords.verify(current));
+      } finally {
+        limiter.end(client, ok);
       }
+      if (!ok) throw new HttpError(403, "The current password is wrong");
       if (typeof next !== "string") throw new HttpError(400, "New password missing");
       await passwords.set(next);
       return send(res, 200, { ok: true }, { "set-cookie": sessionCookie(req, sessions.renew(sessionId), 7 * 24 * 3600) });
@@ -264,6 +349,11 @@ export function startWebServer(deps: WebDeps): Server {
       if (!Number.isInteger(hours) || hours < 1 || hours > 24 * 90) throw new HttpError(400, "hours must be a whole number from 1 to 2160");
       return send(res, 200, admin.runStats(hours));
     }
+    if (route === "/activity" && method === "GET") {
+      const days = Number(url.searchParams.get("days") || 7);
+      if (!Number.isInteger(days) || days < 1 || days > 31) throw new HttpError(400, "days must be a whole number from 1 to 31");
+      return send(res, 200, admin.runActivity(days));
+    }
     if (route === "/attempts" && method === "GET") {
       const number = Number(url.searchParams.get("number"));
       const repo = url.searchParams.get("repo") || "";
@@ -276,8 +366,7 @@ export function startWebServer(deps: WebDeps): Server {
     if (m && method === "GET") {
       if (url.searchParams.get("download")) {
         admin.getRun(m[1]);
-        res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "content-disposition": `attachment; filename="${m[1]}-${m[2]}.log"` });
-        return res.end(admin.runs.readFullLog(m[1], m[2]));
+        return downloadLog(res, m[1], m[2]);
       }
       return send(res, 200, admin.getLog(m[1], m[2], Number(url.searchParams.get("bytes") || 64 * 1024)));
     }
@@ -312,7 +401,13 @@ export function startWebServer(deps: WebDeps): Server {
     if (route === "/updater" && method === "GET") return send(res, 200, admin.getUpdater());
     if (route === "/updater/actions" && method === "POST") return send(res, 200, admin.updaterAction(String((await readJsonBody(req)).action ?? "")));
     if (route === "/helpers" && method === "GET") return send(res, 200, admin.listHelpers());
+    if (route === "/helpers/busy" && method === "GET") {
+      const hours = Number(url.searchParams.get("hours") || 26);
+      if (!Number.isInteger(hours) || hours < 1 || hours > 7 * 24) throw new HttpError(400, "hours must be a whole number from 1 to 168");
+      return send(res, 200, admin.helpersBusy(hours));
+    }
     if (route === "/helper-mode" && method === "GET") return send(res, 200, admin.helperMode());
+    if (route === "/helper-mode/activity" && method === "GET") return send(res, 200, admin.helperActivity() ?? { on: false });
     if (route === "/helper-mode" && method === "POST") return send(res, 200, await admin.enterHelperMode(await readJsonBody(req)));
     if (route === "/helper-mode" && method === "DELETE") return send(res, 200, admin.leaveHelperMode());
     if (route === "/helpers/check-address" && method === "POST") return send(res, 200, await admin.checkHelperAddress(await readJsonBody(req)));
@@ -348,19 +443,66 @@ export function startWebServer(deps: WebDeps): Server {
     throw new HttpError(404, "Not found");
   }
 
+  /**
+   * A whole log as a file, streamed: pull request code decides its size, so it is never read into
+   * memory at once. Escape sequences of logs written before they were stripped are dropped on the way.
+   */
+  async function downloadLog(res: ServerResponse, runId: string, stream: string) {
+    const file = admin.runs.logFile(runId, stream);
+    const headers = { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "content-disposition": `attachment; filename="${runId}-${stream}.log"` };
+    if (!existsSync(file)) {
+      res.writeHead(200, headers);
+      return res.end();
+    }
+    const input = createReadStream(file, { encoding: "utf8" });
+    // The answer starts only once the file is open, so a read error is an error, not an empty "log".
+    await new Promise<void>((resolve, reject) => {
+      input.once("open", () => resolve());
+      input.once("error", reject);
+    });
+    res.writeHead(200, headers);
+    // Escape sequences never span lines: each chunk goes out up to its last line end, the rest waits
+    // for the next chunk. A line longer than 64 KB goes out in parts, cut before its last escape.
+    let rest = "";
+    const stripper = new Transform({
+      decodeStrings: false,
+      transform(chunk: string, _encoding, done) {
+        const text = rest + chunk;
+        let cut = text.lastIndexOf("\n") + 1;
+        if (!cut && text.length >= 64 * 1024) {
+          const esc = text.lastIndexOf("\u001b");
+          cut = esc >= text.length - 256 ? esc : text.length;
+        }
+        rest = text.slice(cut);
+        done(null, stripAnsi(text.slice(0, cut)));
+      },
+      flush(done) {
+        done(null, stripAnsi(rest));
+      },
+    });
+    try {
+      await pipeline(input, stripper, res);
+    } catch {
+      // The client went away; pipeline has closed the file.
+    }
+  }
+
   /** Server-sent events: status snapshots, run updates and live log output. */
   function events(req: IncomingMessage, res: ServerResponse) {
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" });
-    const sendEvent = (event: string, data: unknown) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-    const status = admin.status();
-    sendEvent("status", status);
-    // The running checks as they are now: the page shows each at once, not only after its next change.
-    for (const job of status.running) {
-      const run = job.runId ? admin.runs.get(job.runId) : undefined;
-      if (run) sendEvent("run", run);
-    }
-    // After a restart (an update) the open page learns at once what the updater did meanwhile.
-    sendEvent("updater", admin.getUpdater());
+    let closed = false;
+    /** Ends the stream at once; the page's EventSource connects again and gets a fresh snapshot. */
+    const close = () => {
+      cleanup();
+      res.destroy();
+    };
+    const write = (text: string) => {
+      if (closed || res.writableEnded || res.destroyed) return;
+      res.write(text);
+      // A client that stopped reading (a sleeping laptop, a stuck proxy) would keep every event in memory.
+      if (res.writableLength > SSE_MAX_BUFFERED) close();
+    };
+    const sendEvent = (event: string, data: unknown) => write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     let pending: NodeJS.Timeout | null = null;
     const onQueue = () => {
       if (pending) return;
@@ -370,7 +512,7 @@ export function startWebServer(deps: WebDeps): Server {
       }, 200);
     };
     const onRun = (run: unknown) => sendEvent("run", run);
-    const onLog = (entry: unknown) => sendEvent("log", entry);
+    const onLog = (entry: LogEntry) => sendEvent("log", { ...entry, end: logEnd(admin, entry) });
     // Changes made elsewhere (MCP, another tab): the configuration, the AI providers with only
     // whether a key is set, and the MCP tokens without their values.
     const onConfig = () => {
@@ -400,11 +542,14 @@ export function startWebServer(deps: WebDeps): Server {
     };
     admin.helperStore?.on("change", onHelpers);
     const heartbeat = setInterval(() => {
-      res.write(": ping\n\n");
-      // The session may end (logout, password change) while the stream is open.
-      if (!sessions.valid(cookies(req)[COOKIE])) res.end();
+      // The session may end (logout, password change, idle) while the stream is open. An open page is
+      // not use: `check` does not keep the session from going idle.
+      if (!sessions.check(cookies(req)[COOKIE])) return close();
+      write(": ping\n\n");
     }, 25_000);
-    req.on("close", () => {
+    function cleanup() {
+      if (closed) return;
+      closed = true;
       clearInterval(heartbeat);
       if (pending) clearTimeout(pending);
       admin.bot.off("queue", onQueue);
@@ -417,7 +562,26 @@ export function startWebServer(deps: WebDeps): Server {
       admin.updater.off("change", onUpdater);
       admin.helperStore?.off("change", onHelpers);
       if (helpersPending) clearTimeout(helpersPending);
-    });
+    }
+    req.on("close", cleanup);
+    res.on("close", cleanup);
+    // A write to a broken connection: the stream is over, not the process.
+    res.on("error", cleanup);
+
+    // The snapshot, once the listeners are in place.
+    const status = admin.status();
+    sendEvent("status", status);
+    // The running checks as they are now: the page shows each at once, not only after its next change.
+    for (const job of status.running) {
+      const run = job.runId ? admin.runs.get(job.runId) : undefined;
+      if (run) sendEvent("run", run);
+    }
+    // After a restart (an update) the open page learns at once what the updater did meanwhile.
+    sendEvent("updater", admin.getUpdater());
+    // After a reconnect (a sleeping laptop, a restart) the page may hold an old configuration: it gets
+    // the current one, so an editor open meanwhile learns what changed elsewhere before it saves.
+    sendEvent("config", admin.getConfig());
+    sendEvent("ai", admin.listAiProviders());
   }
 
   server.listen(env.port, env.host, () => log(`admin UI and MCP on http://${env.host}:${env.port} (MCP at /mcp)`));

@@ -9,7 +9,7 @@ import { ConfigStore } from "../src/config/store.js";
 import type { Bot } from "../src/core/bot.js";
 import { RunStore } from "../src/core/runs.js";
 import { STALE_MS, Updater } from "../src/updater/channel.js";
-import { inWindow, parseLog, parseRequest, parseSettings, parseStatus, settingsFile } from "../src/updater/protocol.js";
+import { inWindow, parseLog, parseRequest, parseSettings, parseStatus, requestFile, settingsFile } from "../src/updater/protocol.js";
 
 function setup(mounted = true) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "reviewbot-updater-"));
@@ -94,7 +94,7 @@ describe("updater state", () => {
     const { shared, updater } = setup();
     const { pending } = updater.request("update");
     expect(pending).toMatchObject({ action: "update" });
-    expect(parseRequest(readFileSync(path.join(shared, "request"), "utf8"))).toEqual({ id: pending!.id, action: "update" });
+    expect(parseRequest(readFileSync(path.join(shared, "request"), "utf8"))).toEqual({ id: pending!.id, action: "update", at: Date.parse(pending!.at) });
     writeFileSync(path.join(shared, "status.json"), status({ handled: "someone-else" }));
     expect(updater.state().pending).not.toBeNull();
     writeFileSync(path.join(shared, "status.json"), status({ handled: pending!.id }));
@@ -114,6 +114,35 @@ describe("updater state", () => {
       { at: "2", level: "info", text: "pulled" },
       { at: "1", level: "ok", text: "updated" },
     ]);
+  });
+
+  it("a heartbeat alone reaches the listeners every 30 s, not at every tick of the updater", () => {
+    const { shared, updater, advance } = setup();
+    const seen: unknown[] = [];
+    updater.on("change", (s: unknown) => seen.push(s));
+    const poll = () => (updater as unknown as { changed(): void }).changed();
+    const at = (s: number) => new Date(Date.parse("2026-10-19T09:00:00Z") + s * 1000).toISOString();
+    writeFileSync(path.join(shared, "status.json"), status({ updatedAt: at(0) }));
+    poll();
+    expect(seen).toHaveLength(1);
+    for (const s of [5, 10, 15, 20, 25]) {
+      advance(5_000);
+      writeFileSync(path.join(shared, "status.json"), status({ updatedAt: at(s) }));
+      poll();
+    }
+    expect(seen).toHaveLength(1);
+    advance(5_000);
+    writeFileSync(path.join(shared, "status.json"), status({ updatedAt: at(30) }));
+    poll();
+    expect(seen).toHaveLength(2);
+    // Anything else goes out at once, the log included.
+    writeFileSync(path.join(shared, "status.json"), status({ updatedAt: at(35), state: "checking" }));
+    poll();
+    expect(seen).toHaveLength(3);
+    writeFileSync(path.join(shared, "log.jsonl"), '{"at":"1","level":"info","text":"checking"}\n');
+    poll();
+    expect(seen).toHaveLength(4);
+    expect(updater.state().log.map((e) => e.text)).toEqual(["checking"]);
   });
 
   it("tells listeners when what the updater shows changes", () => {
@@ -142,7 +171,11 @@ describe("protocol", () => {
   });
 
   it("requests are an id and one of two actions; anything else is ignored", () => {
-    expect(parseRequest("abc123 check\n")).toEqual({ id: "abc123", action: "check" });
+    expect(parseRequest("abc123 check\n")).toEqual({ id: "abc123", action: "check", at: null });
+    expect(parseRequest("abc123 update\n1765000000000\n")).toEqual({ id: "abc123", action: "update", at: 1765000000000 });
+    expect(parseRequest("abc123 update\nsoon\n")).toEqual({ id: "abc123", action: "update", at: null });
+    // An older updater reads the first line only: the time on its own line keeps that line as it was.
+    expect(requestFile("abc123", "check", 1765000000000).split("\n")[0]).toBe("abc123 check");
     expect(parseRequest("abc123 rm -rf /")).toBeNull();
     expect(parseRequest("")).toBeNull();
     expect(parseRequest(null)).toBeNull();

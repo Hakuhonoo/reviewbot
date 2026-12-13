@@ -134,6 +134,35 @@ const history: Spec[] = [
   { repo: "acme/storefront", number: 480, title: "Header: sticky mini cart", hoursAgo: 1.9, minutes: 2, status: "failed", outcome: "AI review requested changes; checks were stopped when it failed", stages: storefront("cancelled", "failure", "skipped", { failStep: 2, blocking: 2 }) },
 ];
 
+// The six days before, for the activity map of the overview: busy working hours, quiet nights and
+// weekends, and one afternoon when most checks failed. Made up from a fixed seed, so every start is alike.
+{
+  let seed = 20261213;
+  const rand = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296);
+  const busy = (hour: number) => (hour < 7 ? 0.1 : hour < 9 ? 0.5 : hour < 13 ? 1 : hour < 14 ? 0.5 : hour < 20 ? 1 : 0.35);
+  const titles = history.map((h) => h.title);
+  let number = 300;
+  for (let day = 1; day < 7; day++) {
+    const date = new Date(now - day * 24 * HOUR);
+    const weekend = date.getDay() === 0 || date.getDay() === 6;
+    for (let hour = 0; hour < 24; hour++) {
+      const at = new Date(date.getFullYear(), date.getMonth(), date.getDate(), hour, 20).getTime();
+      const bad = day === 3 && (hour === 15 || hour === 16);
+      const count = Math.floor(rand() * 4 * busy(hour) * (weekend ? 0.35 : 1) * 1.5) + (bad ? 4 : 0);
+      for (let k = 0; k < count; k++) {
+        const roll = rand();
+        const status: RunRecord["status"] = roll < (bad ? 0.7 : 0.16) ? "failed" : roll < (bad ? 0.8 : 0.2) ? "conflict" : roll < (bad ? 0.82 : 0.23) ? "cancelled" : "merged";
+        const repo = rand() < 0.6 ? "acme/storefront" : "acme/payments-api";
+        history.push({
+          repo, number: number++, title: titles[Math.floor(rand() * titles.length)], hoursAgo: (now - at - k * 7 * MIN) / HOUR, minutes: 3 + Math.floor(rand() * 9), status,
+          outcome: { merged: "Merged (merge)", failed: "Checks failed", conflict: "Does not merge cleanly into main", cancelled: "Cancelled" }[status as string] ?? "",
+          stages: status === "merged" ? storefront("success", "success", "success") : status === "failed" ? storefront("failure", "skipped", "skipped") : storefront("skipped", "skipped", "skipped"),
+        });
+      }
+    }
+  }
+}
+
 history.forEach((h, i) => {
   const startedAt = now - h.hoursAgo * HOUR;
   const head = sha(`${h.repo}${h.number}`);
@@ -155,7 +184,12 @@ history.forEach((h, i) => {
     gate: { ...gate, stagesPassed: h.status === "merged" || h.status === "passed" },
     reportPosted: true,
     outcome: h.outcome,
-    stages: h.stages.map((s) => ({ ...s, startedAt, finishedAt: startedAt + h.minutes * MIN })),
+    // Command stages got their room at once; every third run sent its first one to a helper (the Today strip of the Helpers page).
+    stages: h.stages.map((s, k) => ({
+      ...s, startedAt, finishedAt: startedAt + h.minutes * MIN,
+      ...(s.kind === "command" && s.state !== "skipped" ? { slotAt: startedAt } : {}),
+      ...(s.kind === "command" && k === 0 && i % 3 === 1 && s.state !== "skipped" ? { where: i % 2 ? { helperId: "a1b2c3d4e5f6", helper: "TANYPC" } : { helperId: "b2c3d4e5f6a1", helper: "laptop" } } : {}),
+    })),
     attempt: h.attempt ?? 1,
   };
   runs.save(run);
@@ -376,7 +410,13 @@ const helperInfo = { system: "Windows 11 · WSL2", arch: "x64", cpus: 8, memoryM
 writeFileSync(path.join(env.dataDir, "helpers.json"), JSON.stringify({ helpers: [
   { id: "a1b2c3d4e5f6", name: "TANYPC", tokenHash: "0".repeat(64), createdAt: new Date(now - 5 * 24 * HOUR).toISOString(), paused: false, external: false, version: env.version, info: helperInfo, lastSeenAt: new Date(now).toISOString(),
     resources: { cpus: 8, memoryMb: 12_288, capacity: null, databaseMemoryMb: 1024 } },
+  { id: "b2c3d4e5f6a1", name: "laptop", tokenHash: "1".repeat(64), createdAt: new Date(now - 4 * 24 * HOUR).toISOString(), paused: false, external: false, version: env.version, info: { system: "Ubuntu 24.04", arch: "x64", cpus: 4, memoryMb: 8192 }, lastSeenAt: new Date(now - 3 * HOUR).toISOString() },
 ] }));
+// When they were online (helpers-online.json): TANYPC since this morning with a break at lunch, the laptop for a while.
+writeFileSync(path.join(env.dataDir, "helpers-online.json"), JSON.stringify({ from: now - 3 * 24 * HOUR, helpers: {
+  a1b2c3d4e5f6: [{ from: now - 30 * HOUR, to: now - 15 * HOUR }, { from: now - 9.5 * HOUR, to: now - 5.2 * HOUR }, { from: now - 4.6 * HOUR }],
+  b2c3d4e5f6a1: [{ from: now - 13 * HOUR, to: now - 3 * HOUR }],
+} }));
 const helperStore = new HelperStore(path.join(env.dataDir, "helpers.json"));
 const helperBeat = () => helperStore.heartbeat("a1b2c3d4e5f6", { state: "ready", version: env.version, info: helperInfo, update: "" }, "192.168.1.101");
 helperBeat();

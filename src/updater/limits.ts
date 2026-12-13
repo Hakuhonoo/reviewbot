@@ -261,7 +261,8 @@ export class LimitsWriter {
     // error is shown); or it has not answered for a while.
     const failed = !!status?.error && statusAt > this.lower.at;
     const silent = since > LIMITS_HOLD_MS && !(statusAt > t - LIMITS_HOLD_MS);
-    if (now === null || now < this.lower.memoryMb + 1 || failed || silent || since > LIMITS_HOLD_MAX_MS) {
+    // No limit yet (null) is not the lower one applied: it holds on like any other.
+    if ((now !== null && now < this.lower.memoryMb + 1) || failed || silent || since > LIMITS_HOLD_MAX_MS) {
       this.lower = null;
       return false;
     }
@@ -278,11 +279,14 @@ export class LimitsWriter {
     if (!existsSync(this.dir)) return;
     const now = this.opts.current().memoryMb;
     const target = this.targetMb(w);
-    const less = target !== null && now !== null && target < now;
+    // No limit at all (null) is more than any limit.
+    const less = target !== null && (now === null || target < now);
     // Less memory waits for no stage running; the cores go at once, with the memory it has now (not
     // null, which gives back the memory of before), rounded and at least MIN_LIMIT_MEMORY_MB so the
-    // updater still reads the file.
-    const out: WantedLimits = less && this.opts.busy() ? { cpus: w.cpus, memoryMb: Math.max(MIN_LIMIT_MEMORY_MB, Math.round(now)) } : w;
+    // updater still reads the file. A container with no limit keeps none: null changes nothing then
+    // (there is no lower limit of before to give back).
+    const keep = now === null ? null : Math.max(MIN_LIMIT_MEMORY_MB, Math.round(now));
+    const out: WantedLimits = less && this.opts.busy() ? { cpus: w.cpus, memoryMb: keep } : w;
     try {
       const content = `${JSON.stringify(out)}\n`;
       if (content !== this.file) writeFileAtomic(path.join(this.dir, LIMITS_FILES.wanted), content, 0o600);

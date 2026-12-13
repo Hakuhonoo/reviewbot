@@ -121,6 +121,8 @@ export const paths = (env: Env) => ({
   helperTls: path.join(env.dataDir, "helper-tls"),
   /** On a helper: the ReviewBot it belongs to and its token (src/helpers/agent.ts). */
   helperState: path.join(env.dataDir, "helper.json"),
+  /** On a helper: the stages it ran and when it was in touch, the last 7 days (src/helpers/journal.ts). */
+  helperJournal: path.join(env.dataDir, "helper-journal.json"),
   /** Present: this ReviewBot works as a helper of another one (src/helpers/mode.ts). */
   helperMode: path.join(env.dataDir, "helper-mode.json"),
   runs: path.join(env.dataDir, "runs"),

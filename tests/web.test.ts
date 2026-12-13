@@ -242,6 +242,17 @@ describe("HTTP server", () => {
     expect(await nullBody.json()).toEqual({ error: "Expected a JSON object" });
     const badHours = await fetch(`${base}/api/stats?hours=abc`, { headers: { cookie: session } });
     expect(badHours.status).toBe(400);
+    const activity = await fetch(`${base}/api/activity?days=7`, { headers: { cookie: session } });
+    expect(await activity.json()).toMatchObject({ days: 7, historyFrom: null, runs: [] });
+    const badDays = await fetch(`${base}/api/activity?days=40`, { headers: { cookie: session } });
+    expect(badDays.status).toBe(400);
+    // The Today strip of the Helpers page: the places held over the last hours, here and on each helper.
+    const busy = await fetch(`${base}/api/helpers/busy?hours=26`, { headers: { cookie: session } });
+    const busyBody = (await busy.json()) as { now: number; since: number };
+    expect(busyBody).toMatchObject({ historyFrom: null, here: { capacity: expect.any(Number), spans: [] }, helpers: [] });
+    expect(busyBody.now - busyBody.since).toBe(26 * 3600_000);
+    const badBusy = await fetch(`${base}/api/helpers/busy?hours=500`, { headers: { cookie: session } });
+    expect(badBusy.status).toBe(400);
     // A key request without a key is a mistake, not a removal.
     const noKey = await fetch(`${base}/api/ai/providers/${DEFAULT_AI_PROVIDERS[0].id}/key`, { method: "PUT", headers: { cookie: session, "content-type": "application/json", "x-reviewbot": "1" }, body: "{}" });
     expect(noKey.status).toBe(400);

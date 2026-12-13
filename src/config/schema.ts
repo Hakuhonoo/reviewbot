@@ -10,7 +10,9 @@ import { DEFAULT_MIN_SEVERITY, SEVERITIES } from "../stages/review/verdict.js";
  * come from the container environment (see src/env.ts).
  */
 
-const ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
+// Not "constructor": the one name of an Object.prototype property this pattern lets through, which
+// a lookup in a plain object (a stage's databases, the stored keys) would find without it being set.
+const ID = /^(?!constructor$)[a-z0-9][a-z0-9-]{0,39}$/;
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -598,7 +600,7 @@ export function groupSizes(stages: readonly { group: number }[]): Map<number, nu
 
 /** How a stage uses a database: command stages get every database of the run unless they say otherwise. */
 export function databaseMode(stage: Stage, id: string): "run" | "own" | "none" {
-  return stage.kind === "command" ? (stage.databases[id] ?? "run") : "none";
+  return stage.kind === "command" ? ((Object.hasOwn(stage.databases, id) ? stage.databases[id] : undefined) ?? "run") : "none";
 }
 
 export function stageProblems(stages: readonly Stage[]): string[] {

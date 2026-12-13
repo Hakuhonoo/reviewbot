@@ -110,6 +110,30 @@ describe("the container's cores and memory (Helpers → Resources)", () => {
     expect(() => none.want({ cpus: 2, memoryMb: null })).not.toThrow();
   });
 
+  it("a container with no memory limit gets one only once no stage runs, and holds new stages until it has it", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "reviewbot-limits-"));
+    let busy = true;
+    let memoryMb: number | null = null;
+    let now = 0;
+    const writer = new LimitsWriter(dir, { busy: () => busy, current: () => ({ memoryMb }), now: () => now });
+    const written = () => JSON.parse(readFileSync(path.join(dir, LIMITS_FILES.wanted), "utf8"));
+    writer.want({ cpus: 6, memoryMb: 8192 });
+    // A stage runs: the cores go now, the memory stays unlimited.
+    expect(written()).toEqual({ cpus: 6, memoryMb: null });
+    expect(writer.waiting()).toMatch(/8 GB of memory once the running stages end/);
+    expect(writer.holding()).toBe(false);
+    busy = false;
+    writer.flush();
+    expect(written()).toEqual({ cpus: 6, memoryMb: 8192 });
+    // Not applied yet (still no limit): new stages wait…
+    expect(writer.holding()).toBe(true);
+    now = 5_000;
+    expect(writer.holding()).toBe(true);
+    // …until the container has it.
+    memoryMb = 8192;
+    expect(writer.holding()).toBe(false);
+  });
+
   it("once less memory is written, no new stage starts until the container has it, the updater fails or stops answering", () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "reviewbot-limits-"));
     let memoryMb = 8192;

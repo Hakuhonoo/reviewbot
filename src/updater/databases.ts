@@ -31,6 +31,10 @@ const secretHash = (password: string) => createHash("sha256").update(password).d
 const MB = 1024 * 1024;
 /** After a failed start, the next try waits this long (a broken download is not retried every tick). */
 export const RETRY_MS = 60_000;
+/** The status is written when it changed, and at least this often: the bot's heartbeat (its STALE_MS is a minute). */
+export const STATUS_HEARTBEAT_MS = 15_000;
+/** A server nobody wants and that is not there is looked for in Docker this seldom (and at once when databases.json changes). */
+export const ABSENT_POLL_MS = 30_000;
 
 export type KeeperDeps = {
   docker: Docker;
@@ -69,6 +73,11 @@ export class DatabaseKeeper {
   /** One start at a time per kind (a download can take minutes; ticks go on meanwhile). */
   private readonly busy = new Set<DatabaseServerKind>();
   private readonly retryAt = new Map<DatabaseServerKind, number>();
+  /** When to look again for a server nobody wants and that was absent. */
+  private readonly absentUntil = new Map<DatabaseServerKind, number>();
+  private wantedRaw: string | null = null;
+  private written = "";
+  private writtenAt = 0;
 
   constructor(private readonly d: KeeperDeps) {
     for (const kind of DATABASE_SERVER_KINDS) this.status.set(kind, { state: "absent", downloaded: false, imageSize: 0, step: "", error: "" });
@@ -83,16 +92,25 @@ export class DatabaseKeeper {
     this.write();
   }
 
+  /** Writes the status when it changed, or when the heartbeat is due. */
   write(): void {
-    const servers = Object.fromEntries(this.status);
-    writeFileAtomic(this.file(DATABASE_FILES.status), serverStatusFile({ updatedAt: new Date(this.d.now()).toISOString(), servers }), 0o600);
+    const servers = JSON.stringify(Object.fromEntries(this.status));
+    const t = this.d.now();
+    if (servers === this.written && t - this.writtenAt < STATUS_HEARTBEAT_MS) return;
+    writeFileAtomic(this.file(DATABASE_FILES.status), serverStatusFile({ updatedAt: new Date(t).toISOString(), servers: Object.fromEntries(this.status) }), 0o600);
+    this.written = servers;
+    this.writtenAt = t;
   }
 
   /** Reads what ReviewBot wants and moves each server towards it. */
   async tick(): Promise<void> {
-    const wanted = parseWanted(readTail(this.file(DATABASE_FILES.wanted)));
+    const raw = readTail(this.file(DATABASE_FILES.wanted));
+    if (raw !== this.wantedRaw) this.absentUntil.clear();
+    this.wantedRaw = raw;
+    const wanted = parseWanted(raw);
     for (const kind of DATABASE_SERVER_KINDS) {
       if (this.busy.has(kind)) continue;
+      if (!wanted[kind]?.wanted && this.status.get(kind)!.state === "absent" && this.d.now() < (this.absentUntil.get(kind) ?? 0)) continue;
       try {
         await this.reconcile(kind, wanted[kind]);
       } catch (error) {
@@ -119,7 +137,8 @@ export class DatabaseKeeper {
         await this.d.docker.remove(info.Id);
         this.d.log("info", `stopped ${s.label}: no run needs it`);
       }
-      this.set(kind, { state: "absent", downloaded, imageSize, step: "", error: "" });
+      this.set(kind, { state: "absent", downloaded, imageSize, memoryMb: undefined, step: "", error: "" });
+      this.absentUntil.set(kind, this.d.now() + ABSENT_POLL_MS);
       return;
     }
     // Made with another admin password (the bot's data was reset): the bot could not use it. Nothing
@@ -131,7 +150,9 @@ export class DatabaseKeeper {
       return this.reconcile(kind, wanted);
     }
     if (info?.State?.Running) {
-      this.set(kind, { state: "running", downloaded, imageSize, step: "", error: "" });
+      // The memory it runs with: the bot asks for a new server (once no run uses this one) when it differs from the setting.
+      const memory = (info.HostConfig as { Memory?: unknown } | undefined)?.Memory;
+      this.set(kind, { state: "running", downloaded, imageSize, memoryMb: typeof memory === "number" && memory > 0 ? Math.round(memory / MB) : undefined, step: "", error: "" });
       return;
     }
     // Wanted and not running: start it in the background, so other kinds and ticks go on.
@@ -161,7 +182,7 @@ export class DatabaseKeeper {
       const id = await this.d.docker.create(this.name(kind), serverSpec(kind, wanted, network));
       await this.d.docker.start(id);
       const image = await this.d.docker.inspectImage(`${s.image}:${s.tag}`);
-      this.set(kind, { state: "running", downloaded: true, imageSize: (image as { Size?: number } | null)?.Size ?? 0, step: "", error: "" });
+      this.set(kind, { state: "running", downloaded: true, imageSize: (image as { Size?: number } | null)?.Size ?? 0, memoryMb: wanted.memoryMb, step: "", error: "" });
       this.d.log("ok", `started ${s.label} ${s.version} (${wanted.memoryMb} MB, data in memory)`);
     } catch (error) {
       const message = error instanceof DockerError ? error.message : errorMessage(error);

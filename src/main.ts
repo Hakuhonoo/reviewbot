@@ -24,11 +24,15 @@ import { describeProcs, readAsUsers, systemReaper } from "./core/processes.js";
 import { HelperStore } from "./helpers/store.js";
 import { ensureHelperTls, peerCertificate, sameFingerprint, type HelperTls } from "./helpers/tls.js";
 import { HelperPool } from "./helpers/pool.js";
-import { HelperRemote } from "./helpers/remote.js";
+import { clearHelperBundles, HelperRemote } from "./helpers/remote.js";
 import { startHelperListener } from "./helpers/listener.js";
 import { updaterVersionCheck } from "./helpers/version-check.js";
 import { startHelperRuntime, type HelperRuntime } from "./helpers/agent.js";
 import { leaveHelperMode, startMode, writeHelperMode } from "./helpers/mode.js";
+
+/** How long a stop waits for the running checks to end, and the most it takes in all (compose gives 30 s). */
+const SHUTDOWN_WAIT_MS = 20_000;
+const SHUTDOWN_MOST_MS = 25_000;
 
 /** Starts ReviewBot: configuration, the queue and forwarders, the admin UI and the MCP endpoint. */
 export function serve(): void {
@@ -39,6 +43,7 @@ export function serve(): void {
   if (env.dropPrivileges) chmodSync(env.dataDir, 0o700);
   mkdirSync(env.workDir, { recursive: true });
   clearWorktrees(env);
+  clearHelperBundles(env.workDir);
   // Cache folders a restart left half deleted (src/core/repo-cache.ts).
   void removeTrash(env).catch((error) => log(`could not delete old cache folders: ${(error as Error).message}`));
   // Pull request code runs as its own users; without them (dev) only the tagged processes of this user are stopped.
@@ -163,6 +168,7 @@ export function serve(): void {
     runtime = helper;
     admin.attachHelperMode({
       status: helper.status,
+      activity: helper.activity,
       leave: () => {
         // Leaving would cut off the stages the main ReviewBot sent: they finish first.
         const running = helper.worker.running.size;
@@ -223,13 +229,30 @@ export function serve(): void {
     stopping = true;
     log(why);
     runtime?.stop();
-    void bot.shutdown();
-    updater.stop();
-    databases.stop();
+    // No new requests; the open ones (event streams) end now, so they hold nothing.
     server.close();
+    server.closeAllConnections();
     helperServer?.close();
-    // Gives the forwarders time to remove their webhooks and the running stage to post its status.
-    setTimeout(() => process.exit(0), 8_000).unref();
+    // The running checks stop: their steps get SIGTERM, then SIGKILL after 10 s (src/core/run.ts), and
+    // each run posts its final statuses and drops its databases; the forwarders remove their webhooks
+    // as they exit. Both waited for, within the container's stop grace period (30 s).
+    setTimeout(() => process.exit(0), SHUTDOWN_MOST_MS).unref();
+    void bot.shutdown(SHUTDOWN_WAIT_MS).finally(() => {
+      updater.stop();
+      databases.stop();
+      setTimeout(() => process.exit(0), 500).unref();
+    });
   };
   for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, () => stopAll(`${signal}: stopping`));
+  const describe = (error: unknown) => redact(error instanceof Error ? (error.stack ?? error.message) : String(error));
+  // An exception nothing caught leaves the process in an unknown state: logged, then the same
+  // graceful stop (the runs post their final statuses, the steps are stopped; once, see stopping)
+  // instead of dying in the middle of them.
+  process.on("uncaughtException", (error) => {
+    log(`uncaught exception: ${describe(error)}`);
+    stopAll("uncaught exception: stopping");
+  });
+  // A promise nobody waited for only lost its own result: logged, the bot goes on (one that pull
+  // request code can make fail must never stop the bot).
+  process.on("unhandledRejection", (error) => log(`unhandled rejection: ${describe(error)}`));
 }

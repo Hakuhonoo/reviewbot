@@ -33,6 +33,8 @@ export async function runCommandStage(ctx: StageContext, stage: CommandStage): P
       timeoutMs: step.timeoutMinutes * 60_000,
       signal: ctx.signal,
       onOutput: ctx.log,
+      // Only the exit code is read: the output is in the log.
+      keepNone: true,
       ...(ctx.env.dropPrivileges ? { uid: ctx.env.runnerUid, gid: ctx.env.runnerGid } : {}),
     });
     const seconds = Math.round((Date.now() - stepStarted) / 1000);

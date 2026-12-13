@@ -6,7 +6,7 @@ import type { AiProvider } from "../../config/schema.js";
 import { errorMessage, sleep } from "../../util.js";
 import type { StageContext } from "../types.js";
 import { mergeAttempts, type Batch, type BatchResult } from "./plan.js";
-import { readTreeFile } from "./tree-file.js";
+import { readCommitFile } from "../../core/git.js";
 import { REVIEW_SCHEMA, SEVERITY_SCALE, parseReviewVerdict, type ReviewVerdict } from "./verdict.js";
 
 /**
@@ -22,10 +22,13 @@ import { REVIEW_SCHEMA, SEVERITY_SCALE, parseReviewVerdict, type ReviewVerdict }
 
 /**
  * Repository guidance the model cannot open itself (it has no tools), at most this many bytes in
- * all. Read with readTreeFile: the tree is untrusted and this runs in the bot process.
+ * all. Read from the test merge commit in the bot's clone (readCommitFile), once per review: the
+ * tree is the runner's and can change while the review runs.
  */
 const GUIDANCE_FILES = ["CLAUDE.md", "AGENTS.md", "CONTRIBUTING.md"];
 const GUIDANCE_LIMIT = 40_000;
+/** A guidance file larger than this is left out (it is not read into memory to be cut). */
+const GUIDANCE_FILE_MAX = 1024 * 1024;
 
 export type ApiBatchInput = {
   provider: AiProvider;
@@ -35,6 +38,8 @@ export type ApiBatchInput = {
   timeoutMinutes: number;
   batch: Batch & { patch: string; lines: number };
   batches: number;
+  /** The repository's guidance files (guidance()), read once for the whole review. */
+  guidance?: string;
   /** Tests only: shorter rate-limit waits. */
   rateLimitWaits?: { first: number; max: number };
   /**
@@ -44,13 +49,15 @@ export type ApiBatchInput = {
   canHandOver?: boolean;
 };
 
-export function guidance(tree: string): string {
+/** The guidance files of commit `sha` in the clone `dir`, cut to GUIDANCE_LIMIT bytes in all. One that cannot be read is left out. */
+export async function guidance(dir: string, sha: string): Promise<string> {
   let left = GUIDANCE_LIMIT;
   const parts: string[] = [];
   for (const name of GUIDANCE_FILES) {
     if (left <= 0) break;
-    const text = readTreeFile(tree, name, left);
-    if (text === null) continue;
+    const file = await readCommitFile(dir, sha, name, GUIDANCE_FILE_MAX).catch(() => null);
+    if (file?.kind !== "file") continue;
+    const text = Buffer.from(file.text).subarray(0, left).toString("utf8");
     left -= Buffer.byteLength(text);
     parts.push(`--- ${name} ---\n${text}`);
   }
@@ -145,13 +152,16 @@ async function completeWaitingOutLimits(ctx: StageContext, label: string, send: 
   }
 }
 
+/** Finish reasons of an answer that hit the output limit: OpenAI `length`, Anthropic `max_tokens`, Gemini `MAX_TOKENS`. */
+const OUTPUT_LIMIT = /^(length|max_tokens|max_output_tokens)$/i;
+
 const sameTokens = (answer: unknown, expected: readonly string[]) =>
   Array.isArray(answer) && answer.length === expected.length && answer.every((t, i) => t === expected[i]);
 
 /** One batch, with one retry when the answer was unusable. Logs go through ctx.log, redacted. */
 export async function apiReviewBatch(ctx: StageContext, input: ApiBatchInput, fetchImpl?: Fetch): Promise<BatchResult> {
   const patch = readFileSync(input.batch.patch, "utf8");
-  const notes = guidance(ctx.tree);
+  const notes = input.guidance ?? "";
   const attempts: ReviewVerdict[] = [];
   for (let attempt = 1; attempt <= 2; attempt++) {
     if (ctx.signal.aborted) break;
@@ -178,6 +188,13 @@ export async function apiReviewBatch(ctx: StageContext, input: ApiBatchInput, fe
       // With another provider to hand the batch to, a rate limit is not waited out (see canHandOver).
       const answer = input.canHandOver ? await send() : await completeWaitingOutLimits(ctx, `batch ${input.batch.index}`, send, signal, input.rateLimitWaits);
       const json = extractJson(answer.text) as Record<string, unknown> | null;
+      if (!answer.complete && OUTPUT_LIMIT.test(answer.finishReason)) {
+        // The same request with the same limit would be cut again (reasoning tokens count too): no second attempt.
+        problem = `the answer was cut off by the output limit (${answer.finishReason}): raise ${input.provider.name}'s maxOutputTokens (now ${input.provider.maxOutputTokens})`;
+        ctx.log(`batch ${input.batch.index}: attempt ${attempt}: ${ctx.redact(problem)}\n`);
+        attempts.push({ verdict: "not_reviewed", blockingIssues: 0, summary: `Batch ${input.batch.index}: ${ctx.redact(problem)}.`, comments: [] });
+        return { batch: input.batch, review: mergeAttempts(attempts), fullyRead: false, outputLimit: true };
+      }
       if (!answer.complete) problem = `the answer was cut off (${answer.finishReason})`;
       else if (!json) problem = "the answer was not JSON";
       else if (!sameTokens(json.checkpoints, marked.tokens)) problem = "the answer did not return every checkpoint: the diff did not fully reach the model (context too small?)";
@@ -196,7 +213,9 @@ export async function apiReviewBatch(ctx: StageContext, input: ApiBatchInput, fe
         attempts.push({ verdict: "not_reviewed", blockingIssues: 0, summary: `Batch ${input.batch.index}: ${reason}.`, comments: [] });
         return { batch: input.batch, review: mergeAttempts(attempts), fullyRead: false, unavailable: { reason, retryAfterMs: error.retryAfterMs } };
       }
-      problem = ctx.signal.aborted ? "cancelled" : errorMessage(error);
+      // A network failure says little ("fetch failed"); its cause's code says what happened.
+      const code = (error as { cause?: { code?: unknown } } | null)?.cause?.code;
+      problem = ctx.signal.aborted ? "cancelled" : `${errorMessage(error)}${typeof code === "string" ? ` (${code})` : ""}`;
     }
     ctx.log(`batch ${input.batch.index}: attempt ${attempt}: ${ctx.redact(problem)}\n`);
     attempts.push({ verdict: "not_reviewed", blockingIssues: 0, summary: `Batch ${input.batch.index}: ${ctx.redact(problem)}.`, comments: [] });

@@ -55,6 +55,30 @@ function readSeverity(value: unknown): Severity {
   return (SEVERITIES as readonly string[]).includes(name) ? (name as Severity) : "critical";
 }
 
+/** A line number as the model gave it: an integer, or digits in a string; anything else is line 1. */
+function readLine(value: unknown): number {
+  const n = typeof value === "string" && /^\s*\d+\s*$/.test(value) ? Number(value) : value;
+  return typeof n === "number" && Number.isInteger(n) && n >= 1 ? n : 1;
+}
+
+/**
+ * One comment of a model's answer. None is dropped: a finding the model gave in a slightly wrong
+ * shape still counts. A line that is not a number becomes line 1; a comment without a path or a
+ * text, or that is not an object at all, is kept as a critical finding (it fails closed).
+ */
+function readComment(raw: unknown): ReviewComment {
+  if (!raw || typeof raw !== "object") return { path: "(unknown)", line: 1, severity: "critical", body: `A finding the review could not read: ${String(JSON.stringify(raw)).slice(0, 500)}` };
+  const c = raw as Record<string, unknown>;
+  const path = typeof c.path === "string" && c.path ? c.path : null;
+  const body = typeof c.body === "string" && c.body ? c.body : null;
+  return {
+    path: path ?? "(unknown)",
+    line: readLine(c.line),
+    severity: path && body ? readSeverity(c.severity) : "critical",
+    body: body ?? `A finding without a description: ${JSON.stringify(c).slice(0, 500)}`,
+  };
+}
+
 /**
  * Reads a provider's structured answer. A failed or malformed run is `not_reviewed`: it
  * never merges, and ReviewBot retries it instead of posting it as findings. What blocks is decided
@@ -69,14 +93,7 @@ export function parseReviewVerdict(raw: unknown): ReviewVerdict {
   if (!out || typeof out !== "object") return failed("The review returned no structured verdict.");
   const verdict = out.verdict === "approve" || out.verdict === "request_changes" || out.verdict === "not_reviewed" ? out.verdict : null;
   if (!verdict) return failed("The review verdict was malformed.");
-  const comments = Array.isArray(out.comments)
-    ? out.comments
-        .filter(
-          (c): c is Record<string, unknown> =>
-            !!c && typeof c === "object" && typeof (c as ReviewComment).path === "string" && Number.isInteger((c as ReviewComment).line) && typeof (c as ReviewComment).body === "string"
-        )
-        .map((c) => ({ path: c.path as string, line: c.line as number, severity: readSeverity(c.severity), body: c.body as string }))
-    : [];
+  const comments = Array.isArray(out.comments) ? out.comments.map(readComment) : [];
   return { verdict, blockingIssues: 0, summary: typeof out.summary === "string" ? out.summary : "", comments };
 }
 

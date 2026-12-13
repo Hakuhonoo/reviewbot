@@ -314,9 +314,11 @@ export const shardCpus = (cores: number, shardsThere: number) => Math.max(1, Mat
  * leaves it out).
  */
 export function assignFiles(files: readonly { path: string; ms: number | null }[], shares: readonly number[]): { files: string[]; ms: number }[] {
-  const known = files.map((f) => f.ms).filter((ms): ms is number => ms !== null && ms >= 0);
+  // A known time is at least 1 ms: files a report gave no time (0) are spread like any other, not
+  // all dealt to the one shard furthest below its part.
+  const known = files.map((f) => f.ms).filter((ms): ms is number => ms !== null && ms >= 0).map((ms) => Math.max(1, ms));
   const fallback = known.length ? median(known) : 1;
-  const timed = files.map((f) => ({ path: f.path, ms: f.ms ?? fallback })).sort((a, b) => b.ms - a.ms || a.path.localeCompare(b.path));
+  const timed = files.map((f) => ({ path: f.path, ms: f.ms === null || f.ms < 0 ? fallback : Math.max(1, f.ms) })).sort((a, b) => b.ms - a.ms || a.path.localeCompare(b.path));
   const total = timed.reduce((a, f) => a + f.ms, 0);
   const shards = shares.map((share) => ({ target: share * total, files: [] as string[], ms: 0 }));
   for (const f of timed) {
@@ -416,20 +418,29 @@ export function parseTestList(output: string): string[] {
 const normalizePath = (p: string) => p.replace(/\\/g, "/").replace(/^(\.\/)+/, "");
 
 /**
+ * The longest time one test file may have (ms). Pull request code writes the report: a longer (or
+ * not finite) time counts as none, so one report cannot skew the plans of every other pull request.
+ */
+export const MAX_FILE_MS = 24 * 3600_000;
+
+/**
  * The time of each test file in a JUnit XML report, ms: Playwright and Vitest write one
  * `<testsuite name="<file>" time="<seconds>">` per file (times of suites with the same name add up).
  * Only read as data: attribute values, nothing else.
  */
 export function parseJUnit(xml: string): Map<string, number> {
   const times = new Map<string, number>();
-  for (const m of xml.matchAll(/<testsuite\b([^>]*)>/g)) {
+  // A tag ends at the next "<" too (none is valid inside one): every attempt stops there, so a
+  // report of "<testsuite " repeated without ">" is read in linear time.
+  for (const m of xml.matchAll(/<testsuite\b([^<>]*)>/g)) {
     const attrs = m[1];
     const name = attr(attrs, "name");
     if (!name) continue;
-    const seconds = Number(attr(attrs, "time") ?? "0");
+    const ms = Math.round(Number(attr(attrs, "time") ?? "0") * 1000);
     const file = normalizePath(name);
-    times.set(file, (times.get(file) ?? 0) + (Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds * 1000) : 0));
+    times.set(file, (times.get(file) ?? 0) + (Number.isFinite(ms) && ms > 0 && ms <= MAX_FILE_MS ? ms : 0));
   }
+  for (const [file, ms] of times) if (ms > MAX_FILE_MS) times.set(file, 0);
   return times;
 }
 
@@ -454,12 +465,15 @@ const decodeXml = (s: string) =>
  * folders) proves none of them but an exact match, and a file several names could mean is not proven.
  */
 export function reportTimes(files: readonly string[], report: ReadonlyMap<string, number>): Map<string, number | null> {
-  // Every name by its suffixes at folder boundaries ("a/b/c.ts": "b/c.ts", "c.ts").
+  // The report names that end with a listed file at a folder boundary ("a/b/c.ts" for "b/c.ts"), by
+  // that file. A name comes from pull request code and may be megabytes long: only its suffixes no
+  // longer than a listed path can be one, and only matches are kept.
+  const listed = new Set(files);
   const bySuffix = new Map<string, string[]>();
   for (const name of report.keys()) {
-    const parts = name.split("/");
-    for (let i = 1; i < parts.length; i++) {
-      const suffix = parts.slice(i).join("/");
+    for (let cut = name.lastIndexOf("/"); cut >= 0 && name.length - cut - 1 <= MAX_TEST_PATH; cut = cut > 0 ? name.lastIndexOf("/", cut - 1) : -1) {
+      const suffix = name.slice(cut + 1);
+      if (!listed.has(suffix)) continue;
       const list = bySuffix.get(suffix);
       if (list) list.push(name);
       else bySuffix.set(suffix, [name]);

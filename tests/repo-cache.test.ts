@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -59,5 +59,21 @@ describe("the repositories' cache folders", { timeout: 30_000 }, () => {
     await removeTrash(t.env);
     expect(readdirSync(paths(t.env).repoCaches)).toEqual(["acme"]);
     expect(existsSync(path.join(t.dir, ".eslintcache"))).toBe(true);
+  });
+});
+
+describe("a cache with read-only folders (Go's module cache)", { timeout: 30_000 }, () => {
+  it("is deleted all the same", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "reviewbot-cache-"));
+    const env = { ...loadEnv({}), dataDir: root, workDir: root, dropPrivileges: false };
+    const dir = ensureRepoCache(env, "acme/go");
+    const locked = path.join(dir, "pkg", "mod", "example.com@v1");
+    mkdirSync(locked, { recursive: true });
+    writeFileSync(path.join(locked, "go.mod"), Buffer.alloc(2 * 1024 * 1024, 1));
+    chmodSync(locked, 0o555);
+    chmodSync(path.join(dir, "pkg", "mod"), 0o555);
+    const result = await pruneRepoCache(env, "acme/go", 1, () => true);
+    expect(result.removed).toBe(true);
+    expect(readdirSync(paths(env).repoCaches)).toEqual(["acme"]);
   });
 });

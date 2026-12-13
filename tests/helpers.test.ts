@@ -3,16 +3,19 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { createServer, request, type Server } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { createServer as createHttpsServer } from "node:https";
+import { connect } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { imageRepo } from "../src/env.js";
 import { settingsSchema } from "../src/config/schema.js";
-import { HelperAgent, PairingRefused, type Post } from "../src/helpers/agent.js";
+import { HelperAgent, PairingRefused, pinnedPost, type Post } from "../src/helpers/agent.js";
 import { checkInstallInput, imageRegistry, reviewbotInstaller, type InstallInput } from "../src/helpers/install.js";
 import { encodeHelperKey } from "../src/helpers/mode.js";
 import { appScript } from "../src/helpers/app-script.js";
 import { helperHandler, startHelperListener } from "../src/helpers/listener.js";
+import { appendLog } from "../src/helpers/worker.js";
 import { HELPER_API, type ComingStage, type Heartbeat, type HelperInfo } from "../src/helpers/protocol.js";
-import { cleanName, CODE_TTL_MS, HelperStore, isPublicAddress } from "../src/helpers/store.js";
+import { cleanName, CODE_TTL_MS, HelperStore, isPublicAddress, ORPHAN_MS } from "../src/helpers/store.js";
 import { ensureHelperTls, sameFingerprint } from "../src/helpers/tls.js";
 import { FILES } from "../src/updater/protocol.js";
 import { LoginLimiter } from "../src/web/auth.js";
@@ -225,6 +228,25 @@ async function serve(store: HelperStore, enabled = true, coming?: (id: string) =
   return { server, post };
 }
 
+describe("a helper whose pairing answer was lost", () => {
+  it("is let go after ORPHAN_MS without a report, so its name and place come back; one that reported stays", () => {
+    let now = 1_000_000;
+    const store = new HelperStore(null, () => now);
+    const removed: string[] = [];
+    store.on("removed", (id: string) => removed.push(id));
+    const lost = store.pair({ code: store.createCode(false).code, name: "pc", info: INFO }, "127.0.0.1");
+    const kept = store.pair({ code: store.createCode(false).code, name: "other", info: INFO }, "127.0.0.1");
+    store.heartbeat(kept.id, beat(), "127.0.0.1");
+    now += ORPHAN_MS - 1;
+    store.dropOrphans();
+    expect(store.list("v").map((h) => h.id).sort()).toEqual([lost.id, kept.id].sort());
+    now += 2;
+    const again = store.pair({ code: store.createCode(false).code, name: "pc", info: INFO }, "127.0.0.1");
+    expect(removed).toEqual([lost.id]);
+    expect(store.list("v").find((h) => h.id === again.id)?.name).toBe("pc");
+  });
+});
+
 describe("the helper port", () => {
   const servers: Server[] = [];
   afterEach(() => servers.splice(0).forEach((s) => s.close()));
@@ -271,6 +293,42 @@ describe("the helper port", () => {
     for (let n = 0; n < 3; n++) expect((await t.post(`${HELPER_API}/pair`, { code: "RBX-AAAA-BBBB", name: "x", info: INFO })).status).toBe(403);
     const blocked = await t.post(`${HELPER_API}/pair`, { code: store.createCode(false).code, name: "x", info: INFO });
     expect(blocked.status).toBe(429);
+  });
+
+  it("a request-target that is not a URL is a bad request, and the port keeps answering", async () => {
+    const store = new HelperStore(null);
+    const t = await serve(store);
+    servers.push(t.server);
+    const port = (t.server.address() as { port: number }).port;
+    const answer = await new Promise<string>((resolve, reject) => {
+      const socket = connect(port, "127.0.0.1", () => socket.end("POST //[ HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+      let text = "";
+      socket.on("data", (c) => (text += c));
+      socket.on("end", () => resolve(text));
+      socket.on("error", reject);
+    });
+    expect(answer).toMatch(/^HTTP\/1\.1 400/);
+    expect((await t.post(`${HELPER_API}/heartbeat`, beat(), "rbh_nope")).status).toBe(401);
+  });
+
+  it("counts a pairing before its body arrives: a burst of slow attempts gets no more tries than the limit", async () => {
+    const store = new HelperStore(null);
+    const t = await serve(store);
+    servers.push(t.server);
+    const port = (t.server.address() as { port: number }).port;
+    const slow = () =>
+      new Promise<number>((resolve, reject) => {
+        const req = request({ host: "127.0.0.1", port, path: `${HELPER_API}/pair`, method: "POST", headers: { "content-type": "application/json" } }, (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.statusCode ?? 0));
+        });
+        req.on("error", reject);
+        req.flushHeaders();
+        setTimeout(() => req.end(JSON.stringify({ code: "RBX-AAAA-BBBB", name: "x", info: INFO })), 200);
+      });
+    const statuses = await Promise.all(Array.from({ length: 10 }, slow));
+    expect(statuses.filter((s) => s === 403).length).toBeLessThanOrEqual(3);
+    expect(statuses.filter((s) => s === 429).length).toBeGreaterThanOrEqual(7);
   });
 
   it("helpers off in the settings: every helper is told it is paused", async () => {
@@ -515,6 +573,18 @@ const hasOpenssl = (() => {
   }
 })();
 
+describe("a job's log waiting to be sent", () => {
+  it("is bounded: past the limit its middle goes, with a note, and its start and newest part stay", () => {
+    let waiting = "";
+    for (let n = 0; n < 1000; n++) waiting = appendLog(waiting, `line ${n} ${"x".repeat(90)}\n`, 10_000);
+    expect(waiting.length).toBeLessThan(10_200);
+    expect(waiting.startsWith("line 0 ")).toBe(true);
+    expect(waiting).toContain("characters of the log left out");
+    expect(waiting.endsWith(`line 999 ${"x".repeat(90)}\n`)).toBe(true);
+    expect(appendLog("ab", "cd", 10)).toBe("abcd");
+  });
+});
+
 describe("the helper port's certificate", () => {
   it.skipIf(!hasOpenssl)("a helper port that is taken turns helpers off and leaves ReviewBot running", async () => {
     const tls = ensureHelperTls(path.join(mkdtempSync(path.join(os.tmpdir(), "reviewbot-tls-")), "helper-tls"));
@@ -525,6 +595,22 @@ describe("the helper port's certificate", () => {
     await new Promise((r) => setTimeout(r, 100));
     expect(server.listening).toBe(false);
     taken.close();
+  });
+
+  it.skipIf(!hasOpenssl)("a POST whose answer is cut short after its headers fails instead of waiting forever", async () => {
+    const tls = ensureHelperTls(path.join(mkdtempSync(path.join(os.tmpdir(), "reviewbot-tls-")), "helper-tls"));
+    const server = createHttpsServer({ key: tls.key, cert: tls.cert }, (_req, res) => {
+      res.writeHead(200, { "content-type": "application/json", "content-length": "100000" });
+      res.write("{\"jobs\": [", () => res.socket?.end());
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const port = (server.address() as { port: number }).port;
+      const answer = pinnedPost({ server: `https://127.0.0.1:${port}`, fingerprint: tls.fingerprint, certPem: tls.cert }, "/helper/v1/work", {}, undefined, 5_000);
+      await expect(answer).rejects.toThrow();
+    } finally {
+      server.close();
+    }
   });
 
   it.skipIf(!hasOpenssl)("is made once and kept; its fingerprint is SHA-256", () => {

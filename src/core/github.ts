@@ -14,6 +14,7 @@ type ApiPull = {
   head: { sha: string; repo: { full_name: string } | null };
   base: { ref: string; repo: { full_name: string } };
   labels: { name: string }[];
+  merged?: boolean;
 };
 
 function toSummary(repo: string, pr: ApiPull): PullRequestSummary {
@@ -28,12 +29,21 @@ function toSummary(repo: string, pr: ApiPull): PullRequestSummary {
     labels: pr.labels.map((l) => l.name),
     title: pr.title,
     author: pr.user?.login,
+    ...(pr.merged !== undefined ? { merged: pr.merged } : {}),
   };
 }
 
+/**
+ * How long one gh call may take. Without a limit a call that hangs (GitHub or the network stalled)
+ * holds what waits for it: a stage step waiting for its status, a scan, the merge gate.
+ */
+export const GH_TIMEOUT_MS = 60_000;
+/** A commit status is small: a POST that takes longer than this is retried or given up. */
+export const STATUS_TIMEOUT_MS = 30_000;
+
 /** All of the answer is kept: cut to the last 200 KB (as run does), long JSON (a PR's reports) would not parse. */
-async function api<T>(path: string, args: string[] = []): Promise<T> {
-  return JSON.parse(await runOk("gh", ["api", path, ...args], { keepAll: true })) as T;
+async function api<T>(path: string, args: string[] = [], timeoutMs = GH_TIMEOUT_MS): Promise<T> {
+  return JSON.parse(await runOk("gh", ["api", path, ...args], { keepAll: true, timeoutMs })) as T;
 }
 
 export async function listOpenPullRequests(repo: string): Promise<PullRequestSummary[]> {
@@ -60,14 +70,24 @@ export async function setStatus(repo: string, sha: string, context: string, stat
     "-f",
     `description=${statusDescription(description)}`,
     ...(targetUrl ? ["-f", `target_url=${targetUrl}`] : []),
-  ]);
+  ], { timeoutMs: STATUS_TIMEOUT_MS });
 }
 
-/** Latest state per context for a commit (GitHub lists statuses newest first). */
+type CombinedStatus = { statuses: { context: string; state: CommitState }[] };
+
+/**
+ * Latest state per context for a commit: GitHub's combined status, which holds one (the latest)
+ * status per context, every page of it. The list of all statuses would not do: a run posts many
+ * progress statuses, and past its first 100 the final status of an early stage is not on that page.
+ */
 export async function getStatuses(repo: string, sha: string): Promise<Map<string, CommitState>> {
-  const statuses = await api<{ context: string; state: CommitState }[]>(`repos/${repo}/commits/${sha}/statuses?per_page=100`);
+  return latestStatuses(await api<CombinedStatus[]>(`repos/${repo}/commits/${sha}/status?per_page=100`, ["--paginate", "--slurp"]));
+}
+
+/** The pages of a combined status as one map (a context on two pages: the first one seen). */
+export function latestStatuses(pages: readonly CombinedStatus[]): Map<string, CommitState> {
   const latest = new Map<string, CommitState>();
-  for (const s of statuses) if (!latest.has(s.context)) latest.set(s.context, s.state);
+  for (const page of pages) for (const s of page.statuses ?? []) if (!latest.has(s.context)) latest.set(s.context, s.state);
   return latest;
 }
 
@@ -97,7 +117,7 @@ function login(): Promise<string> {
  */
 export async function lastReport(repo: string, number: number): Promise<string | null> {
   const me = await login();
-  const pages = await api<PullReview[][]>(`repos/${repo}/pulls/${number}/reviews?per_page=100`, ["--paginate", "--slurp"]);
+  const pages = await api<PullReview[][]>(`repos/${repo}/pulls/${number}/reviews?per_page=100`, ["--paginate", "--slurp"], 2 * GH_TIMEOUT_MS);
   return lastOwnReport(pages.flat(), me);
 }
 

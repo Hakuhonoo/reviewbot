@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -49,6 +49,25 @@ describe("run history filters", () => {
     runs.save(record({ status: "cancelled", stages: [{ id: "r", name: "R", kind: "ai-review", mode: "async", state: "error", description: "", review: { batches: 1, batchesDone: 1, reviewing: [], lines: 10, linesRead: 0, files: 1, skippedFiles: 0, verdict: "not_reviewed" } }] }));
     expect(runs.stats(NOW - 24 * 3600_000)).toEqual({ merged: 2, failed: 1, error: 1, not_reviewed: 1, cancelled: 1 });
   });
+
+  it("lists the runs that ended since a time for the activity map, by when they ended, oldest first", () => {
+    const runs = store();
+    const review = { id: "r", name: "R", kind: "ai-review", mode: "async" as const, state: "error" as const, description: "", review: { batches: 1, batchesDone: 1, reviewing: [], lines: 10, linesRead: 0, files: 1, skippedFiles: 0, verdict: "not_reviewed" } };
+    runs.save(record({ status: "merged", finishedAt: NOW - 1000 }));
+    runs.save(record({ status: "failed", finishedAt: NOW - 3000 }));
+    runs.save(record({ status: "error", finishedAt: NOW - 2000, stages: [review] }));
+    // Started before the window, ended inside it: it counts where it ended.
+    runs.save(record({ status: "conflict", startedAt: NOW - 30 * 3600_000, finishedAt: NOW - 4000 }));
+    // Ended before the window, and one still running: left out.
+    runs.save(record({ status: "merged", startedAt: NOW - 50 * 3600_000, finishedAt: NOW - 49 * 3600_000 }));
+    runs.save(record({ status: "running" }));
+    expect(runs.activity(NOW - 24 * 3600_000)).toEqual([
+      { at: NOW - 4000, status: "conflict" },
+      { at: NOW - 3000, status: "failed" },
+      { at: NOW - 2000, status: "error", notReviewed: true },
+      { at: NOW - 1000, status: "merged" }
+    ]);
+  });
 });
 
 describe("run logs", () => {
@@ -75,5 +94,55 @@ describe("run logs", () => {
     appendFileSync(file, colored);
     expect(runs.readLog("r2", "checks").text).toBe(plain);
     expect(runs.readFullLog("r2", "checks")).toBe(plain);
+  });
+});
+
+describe("a run store that survives its disk", () => {
+  const dirs = () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "reviewbot-runs-"));
+    return { runs: path.join(dir, "runs"), logs: path.join(dir, "logs") };
+  };
+
+  it("starts with a damaged run file, keeping it aside as .corrupt, and drops left temp files", () => {
+    const d = dirs();
+    mkdirSync(d.runs, { recursive: true });
+    writeFileSync(path.join(d.runs, "empty.json"), "");
+    writeFileSync(path.join(d.runs, "cut.json"), '{"id":"cut","repo":"a');
+    writeFileSync(path.join(d.runs, "shape.json"), "{}");
+    writeFileSync(path.join(d.runs, "good.json.123.456.tmp"), "{");
+    const good = record({ id: "good", status: "running", stages: [] });
+    writeFileSync(path.join(d.runs, "good.json"), JSON.stringify(good));
+    const runs = new RunStore(d.runs, d.logs);
+    expect(runs.get("good")?.status).toBe("error");
+    expect(readdirSync(d.runs).sort()).toEqual(["cut.json.corrupt", "empty.json.corrupt", "good.json", "shape.json.corrupt"]);
+  });
+
+  it("does not throw when a run or a log cannot be written", () => {
+    const d = dirs();
+    const runs = new RunStore(d.runs, d.logs);
+    // The runs folder replaced by a file: every write fails, as on a full disk.
+    rmSync(d.runs, { recursive: true });
+    writeFileSync(d.runs, "");
+    rmSync(d.logs, { recursive: true });
+    writeFileSync(d.logs, "");
+    const run = record({ id: "x", status: "running" });
+    expect(() => runs.save(run)).not.toThrow();
+    expect(runs.get("x")?.status).toBe("running");
+    expect(() => runs.appendLog("x", "build", "output\n")).not.toThrow();
+  });
+
+  it("keeps a stage log within its limit and says where it was cut", () => {
+    const d = dirs();
+    const runs = new RunStore(d.runs, d.logs, 1000);
+    const live: string[] = [];
+    runs.on("log", (e: { text: string }) => live.push(e.text));
+    for (let i = 0; i < 100; i++) runs.appendLog("r", "build", `${"y".repeat(99)}\n`);
+    const text = readFileSync(runs.logFile("r", "build"), "utf8");
+    expect(text.length).toBeLessThan(1200);
+    expect(text).toContain("output cut here");
+    expect(runs.logCut("r", "build")).toBe(true);
+    expect(live.join("")).toBe(text);
+    runs.appendLog("r", "test", "small\n");
+    expect(runs.logCut("r", "test")).toBe(false);
   });
 });

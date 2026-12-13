@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -55,11 +55,14 @@ if (!providerModule("test-order")) {
 }
 
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
-const repo = { tree: "", baseSha: "", headSha: "" };
+const repo = { root: "", tree: "", baseSha: "", headSha: "" };
 
 beforeAll(() => {
-  const tree = path.join(mkdtempSync(path.join(os.tmpdir(), "reviewbot-order-")), "tree");
-  mkdirSync(tree);
+  // The bot's clone, where the review reads the change (repos/<owner>/<name> under the work dir).
+  const root = mkdtempSync(path.join(os.tmpdir(), "reviewbot-order-"));
+  const tree = path.join(root, "repos", "acme", "app");
+  mkdirSync(tree, { recursive: true });
+  repo.root = root;
   git(tree, "init", "-q");
   git(tree, "config", "user.email", "t@example.com");
   git(tree, "config", "user.name", "t");
@@ -88,16 +91,16 @@ const providers = [
 ];
 
 /** Reviews the change (one batch a file, a.ts b.ts c.ts), one batch at a time so the order of calls is fixed. */
-async function review(stageFields: Record<string, unknown> = {}, order = ["first", "second"]) {
+async function review(stageFields: Record<string, unknown> = {}, order = ["first", "second"], tree = repo.tree) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "reviewbot-order-data-"));
   const settings = settingsSchema.parse({ aiProviders: providers, aiProviderOrder: order, maxParallelBatches: 1 });
   const log: string[] = [];
   const ctx = {
-    env: { ...loadEnv({}), dataDir: dir, workDir: dir, dropPrivileges: false },
+    env: { ...loadEnv({}), dataDir: dir, workDir: repo.root, dropPrivileges: false },
     repo: { repo: "acme/app", baseBranch: "main" },
     settings,
-    job: { repo: "acme/app", number: 7, sha: repo.headSha, baseSha: repo.baseSha, mergeSha: "merge", slot: 0 },
-    tree: repo.tree,
+    job: { repo: "acme/app", number: 7, sha: repo.headSha, baseSha: repo.baseSha, mergeSha: repo.headSha, slot: 0 },
+    tree,
     signal: new AbortController().signal,
     log: (text: string) => void log.push(text),
     progress: async () => undefined,
@@ -109,6 +112,22 @@ async function review(stageFields: Record<string, unknown> = {}, order = ["first
   const outcome = await runReviewStage(ctx, stage);
   return { outcome, log: log.join("") };
 }
+
+describe("where the review reads the change", () => {
+  it("from the bot's clone by the commit ids, never through the pull request's tree and its .git", async () => {
+    // The step's code made the tree a repository of its own: another HEAD, an external diff command.
+    const tree = mkdtempSync(path.join(os.tmpdir(), "reviewbot-order-evil-"));
+    const marker = path.join(tree, "pwned");
+    git(tree, "init", "-q");
+    const command = `node -e "require('fs').writeFileSync(${JSON.stringify(marker)}, 'x')"`.replace(/\\/g, "/");
+    git(tree, "config", "diff.external", command);
+    git(tree, "config", "core.fsmonitor", command);
+    const { outcome } = await review({}, ["first"], tree);
+    expect(outcome.state).toBe("success");
+    expect(outcome.batches!.map((b) => b.batch.files)).toEqual([["a.ts"], ["b.ts"], ["c.ts"]]);
+    expect(existsSync(marker)).toBe(false);
+  });
+});
 
 describe("the review order", () => {
   it("the first provider reviews every batch while it can", async () => {

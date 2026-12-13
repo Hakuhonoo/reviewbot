@@ -71,7 +71,7 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
  * machine, and every review runs eight of them; the tree never changes, so each distinct git
  * command of the review stage runs for real once and its output file is reused after that.
  */
-const shared = vi.hoisted(() => ({ tree: "", baseSha: "", headSha: "" }));
+const shared = vi.hoisted(() => ({ root: "", tree: "", baseSha: "", headSha: "" }));
 vi.mock("../src/core/run.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/core/run.js")>();
   /** What git wrote to `--output=`, by the rest of its arguments. */
@@ -95,8 +95,11 @@ vi.mock("../src/core/run.js", async (importOriginal) => {
 });
 
 beforeAll(() => {
-  const tree = path.join(mkdtempSync(path.join(os.tmpdir(), "reviewbot-focus-")), "tree");
-  mkdirSync(tree);
+  // The bot's clone, where the review reads the change (repos/<owner>/<name> under the work dir).
+  const root = mkdtempSync(path.join(os.tmpdir(), "reviewbot-focus-"));
+  const tree = path.join(root, "repos", "acme", "app");
+  mkdirSync(tree, { recursive: true });
+  shared.root = root;
   git(tree, "init", "-q");
   git(tree, "config", "user.email", "t@example.com");
   git(tree, "config", "user.name", "t");
@@ -118,17 +121,17 @@ beforeAll(() => {
  */
 function change(minSeverity?: Severity, reviewMemoryBudgetMb?: number, kind = "test-tools", maxParallelBatches?: number) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "reviewbot-focus-"));
-  const { tree, baseSha, headSha } = shared;
+  const { root, tree, baseSha, headSha } = shared;
   const settings = settingsSchema.parse({ aiProviders: [{ id: "tools", name: "Tools", kind, model: "m" }], aiProviderOrder: ["tools"], minSeverity, reviewMemoryBudgetMb, maxParallelBatches });
   const log: string[] = [];
   /** The review progress the stage reported, in order. */
   const progress: ReviewProgress[] = [];
   const ctx = (focus?: ReviewFocus, signal = new AbortController().signal) =>
     ({
-      env: { ...loadEnv({}), dataDir: dir, workDir: dir, dropPrivileges: false },
+      env: { ...loadEnv({}), dataDir: dir, workDir: root, dropPrivileges: false },
       repo: { repo: "acme/app", baseBranch: "main" },
       settings,
-      job: { repo: "acme/app", number: 7, sha: headSha, baseSha, mergeSha: "merge", slot: 0 },
+      job: { repo: "acme/app", number: 7, sha: headSha, baseSha, mergeSha: headSha, slot: 0 },
       tree,
       signal,
       log: (text: string) => void log.push(text),

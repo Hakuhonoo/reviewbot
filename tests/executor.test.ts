@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseConfig, repoSchema, settingsSchema, type RepoConfig } from "../src/config/schema.js";
-import { executeJob, type ExecutorDeps } from "../src/core/executor.js";
+import { executeJob, REF_LAG_REASON, type ExecutorDeps } from "../src/core/executor.js";
 import type { Job } from "../src/core/queue.js";
 import { RunStore, type RunRecord } from "../src/core/runs.js";
 import { loadEnv } from "../src/env.js";
@@ -206,6 +206,26 @@ describe("job execution", () => {
     const jobText = t.runs.readLog(run.id, "job", 64 * 1024).text;
     expect(jobText).toContain("stopped 1 process that still listened on the ports of slot 0: 777 (next-server (v15.5.28) --secret [redacted])");
     expect(jobText).not.toContain("SECRET-VALUE");
+  });
+
+  it("a reading of /proc that fails at the start of a run (pull request code killed the reader) is logged; the free ports decide", async () => {
+    const t = setup({ checks: pass, review: pass, e2e: pass });
+    t.deps.processes = {
+      stopTagged: async () => {
+        throw new Error("could not read /proc as user 1500: the reader ended with SIGKILL");
+      },
+      stopAll: async () => [],
+      freePorts: async () => {
+        throw new Error("could not read /proc as user 1500: the reader ended with SIGKILL");
+      },
+      busyPorts: async () => [],
+      memoryByTag: () => new Map(),
+    };
+    const run = await executeJob(t.deps, repo(FLOW), settings(), t.job, new AbortController().signal);
+    expect(run.status).toBe("merged");
+    const jobText = t.runs.readLog(run.id, "job", 64 * 1024).text;
+    expect(jobText).toContain("could not stop what an earlier run in slot 0 left running: could not read /proc as user 1500");
+    expect(jobText).toContain("could not free the ports of slot 0");
   });
 
   it("a processor-time reading that fails never skips a stage's cleanup", async () => {
@@ -875,7 +895,7 @@ describe("databases", () => {
   const ANALYTICS = { id: "analytics", kind: "postgresql" as const, env: ["ANALYTICS_URL"] };
 
   /** Records database operations and stage starts in one order, and what env each command stage got. */
-  function withDatabases(t: ReturnType<typeof setup>, fail: { create?: string; drop?: string } = {}) {
+  function withDatabases(t: ReturnType<typeof setup>, fail: { create?: string; drop?: string; noServer?: string } = {}) {
     const events: string[] = [];
     const envs: Record<string, Record<string, string> | undefined> = {};
     const stageRunner = t.deps.stageRunner!;
@@ -897,6 +917,7 @@ describe("databases", () => {
       drop: async (_kind, name) => {
         events.push(`drop ${name}`);
         if (fail.drop === name) throw new Error("connection refused");
+        if (fail.noServer === name) return false;
       },
       url: (_kind, name) => `postgresql://u:p@db:5432/${name}`,
     };
@@ -1060,6 +1081,14 @@ describe("databases", () => {
     const ok = await executeJob(u.deps, repo([{ id: "checks", mode: "sync" }], { databases: [MAIN] }), settings(), u.job, new AbortController().signal);
     expect(ok.status).toBe("merged");
     expect(u.runs.readLog(ok.id, "job", 64 * 1024).text).toContain("database rb_acme_app_pr5_main may be left behind (dropped at the next start): connection refused");
+
+    // No server to drop it on: the log does not say it was dropped.
+    const v = setup({ checks: pass });
+    withDatabases(v, { noServer: "rb_acme_app_pr5_main" });
+    const kept = await executeJob(v.deps, repo([{ id: "checks", mode: "sync" }], { databases: [MAIN] }), settings(), v.job, new AbortController().signal);
+    const logs = v.runs.logStreams(kept.id).map((s) => v.runs.readFullLog(kept.id, s)).join("\n");
+    expect(logs).toContain("database rb_acme_app_pr5_main was not dropped: its server is not running (dropped at the next start)");
+    expect(logs).not.toContain("dropped rb_acme_app_pr5_main");
   });
 
   it("adding databases changed no existing workflow hash (no full run of every pull request after the update)", () => {
@@ -1183,21 +1212,313 @@ describe("room for command stages here", () => {
     const checks = gate();
     const t = setup({ checks: checks.behavior, review: failWith("Lint failed") });
     let mb = 400;
+    // The sampler reads only while a command stage runs: the gate opens after its first reading,
+    // not after a fixed time, which a loaded machine can spend before the stage even starts.
+    let sampled!: () => void;
+    const firstSample = new Promise<void>((r) => (sampled = r));
     t.deps.memorySampleMs = 5;
     t.deps.processes = {
       stopTagged: async () => [],
       stopAll: async () => [],
       freePorts: async () => [],
       busyPorts: async () => [],
-      memoryByTag: (prefix) => new Map([[`${prefix}checks`, (mb += 100)], [`${prefix}review`, 50]]),
+      memoryByTag: (prefix) => {
+        sampled();
+        return new Map([[`${prefix}checks`, (mb += 100)], [`${prefix}review`, 50]]);
+      },
     };
     const done = executeJob(t.deps, repo(PAIR), settings(), t.job, new AbortController().signal);
-    await new Promise((r) => setTimeout(r, 40));
+    await firstSample;
     checks.open();
     const run = await done;
     const checksPeak = run.stages.find((s) => s.id === "checks")!.peakMemoryMb!;
     expect(checksPeak).toBeGreaterThan(400);
     expect(t.deps.stageStats!.estimate(stageKey(REPO, "checks")).measured).toBe(1);
     expect(t.deps.stageStats!.estimate(stageKey(REPO, "review")).measured).toBe(0);
+  });
+});
+
+describe("commit statuses", () => {
+  const ONE = [{ id: "checks", mode: "async" as const }];
+  /** A setStatus whose calls end after `delay(state, description)` ms, recorded when they end (as GitHub stores them). */
+  function slowStatuses(t: ReturnType<typeof setup>, delay: (state: string, description: string) => number) {
+    t.deps.github!.setStatus = async (_repo, _sha, context, state, description) => {
+      await new Promise((r) => setTimeout(r, delay(state, description)));
+      t.statuses.push(`${context}=${state}:${description}`);
+    };
+  }
+
+  it("a progress status still in flight never lands after the stage's final one", async () => {
+    const t = setup({
+      checks: async (ctx) => {
+        void ctx.progress("Shards: 4 of 4 passed");
+        return { state: "success", description: "Passed in 12 min" };
+      },
+    });
+    // The progress POST is slow, the final one fast: unordered, the progress would be the last status.
+    slowStatuses(t, (state) => (state === "pending" ? 40 : 0));
+    const run = await executeJob(t.deps, repo(ONE), settings(), t.job, new AbortController().signal);
+    expect(run.status).toBe("merged");
+    expect(t.last("checks")).toBe("reviewbot/checks=success:Passed in 12 min");
+  });
+
+  it("a progress after the stage ended is not posted", async () => {
+    let late: StageContext | null = null;
+    const t = setup({
+      checks: async (ctx) => {
+        late = ctx;
+        return { state: "failure", description: "Lint failed" };
+      },
+    });
+    const run = await executeJob(t.deps, repo(ONE), settings(), t.job, new AbortController().signal);
+    await late!.progress("Running on helper-1");
+    await tick();
+    expect(run.status).toBe("failed");
+    expect(t.last("checks")).toBe("reviewbot/checks=failure:Lint failed");
+    expect(t.statuses).not.toContain("reviewbot/checks=pending:Running on helper-1");
+  });
+
+  it("a final status that GitHub refused is posted again; a progress status is not, nor one that says the same again", async () => {
+    const t = setup({
+      checks: async (ctx) => {
+        await ctx.progress("Running: x (1/1)");
+        await ctx.progress("Running: x (1/1)");
+        await ctx.progress("Going wrong");
+        return { state: "failure", description: "x failed" };
+      },
+    });
+    t.deps.statusRetryMs = 1;
+    const tries: string[] = [];
+    let finalFails = 2;
+    t.deps.github!.setStatus = async (_repo, _sha, context, state, description) => {
+      tries.push(`${state}:${description}`);
+      if (description === "Going wrong") throw new Error("HTTP 502");
+      if (state === "failure" && finalFails-- > 0) throw new Error("HTTP 502");
+      t.statuses.push(`${context}=${state}:${description}`);
+    };
+    const run = await executeJob(t.deps, repo(ONE), settings(), t.job, new AbortController().signal);
+    expect(run.status).toBe("failed");
+    expect(t.last("checks")).toBe("reviewbot/checks=failure:x failed");
+    expect(tries.filter((x) => x === "failure:x failed")).toHaveLength(3);
+    expect(tries.filter((x) => x === "pending:Going wrong")).toHaveLength(1);
+    expect(tries.filter((x) => x === "pending:Running: x (1/1)")).toHaveLength(1);
+    expect(t.runs.readLog(run.id, "job", 64 * 1024).text).toContain("status checks failed: HTTP 502");
+  });
+
+  it("with GitHub slow, progress statuses do not queue up: only the latest waiting one is posted", async () => {
+    const t = setup({
+      checks: async (ctx) => {
+        for (let k = 1; k <= 20; k++) await ctx.progress(`Step ${k}`);
+        return { state: "success", description: "ok" };
+      },
+    });
+    slowStatuses(t, (state) => (state === "pending" ? 50 : 0));
+    const from = Date.now();
+    const run = await executeJob(t.deps, repo(ONE), settings(), t.job, new AbortController().signal);
+    expect(run.status).toBe("merged");
+    // Twenty at 50 ms each would take a second.
+    expect(Date.now() - from).toBeLessThan(800);
+    expect(t.statuses.filter((x) => x.includes("Step")).length).toBeLessThan(5);
+    expect(t.last("checks")).toBe("reviewbot/checks=success:ok");
+  });
+
+  it("a step does not wait for GitHub to take its progress status; the run ends only once every status is posted", async () => {
+    let waited = -1;
+    const t = setup({
+      checks: async (ctx) => {
+        const from = Date.now();
+        await ctx.progress("Running: x (1/1)");
+        waited = Date.now() - from;
+        return { state: "success", description: "ok" };
+      },
+    });
+    slowStatuses(t, (state) => (state === "pending" ? 300 : 0));
+    const run = await executeJob(t.deps, repo(ONE), settings(), t.job, new AbortController().signal);
+    expect(waited).toBeLessThan(150);
+    expect(run.status).toBe("merged");
+    // Posted before the run returned, in order (a progress overtaken by the final status is not posted).
+    expect(t.last("checks")).toBe("reviewbot/checks=success:ok");
+  });
+
+  it("the stages' waiting statuses do not hold the first stage", async () => {
+    const MANY = ["a", "b", "c", "d", "e", "f"].map((id, k) => ({ id, group: k + 1 }));
+    let startedAt = 0;
+    const behaviors = Object.fromEntries(MANY.map((s) => [s.id, pass])) as Record<string, Behavior>;
+    behaviors.a = async () => {
+      startedAt = Date.now();
+      return { state: "success", description: "ok" };
+    };
+    const t = setup(behaviors);
+    slowStatuses(t, (_state, description) => (description === "Waiting for earlier stages" ? 100 : 0));
+    const from = Date.now();
+    const run = await executeJob(t.deps, repo(MANY), settings(), t.job, new AbortController().signal);
+    expect(run.status).toBe("merged");
+    // One after another, six waiting statuses would take 600 ms before the first stage.
+    expect(startedAt - from).toBeLessThan(300);
+  });
+});
+
+describe("the merge gate reads what is true now", () => {
+  const ONE = [{ id: "checks", mode: "async" as const }];
+  const PR = { repo: REPO, number: 5, state: "open", draft: false, headSha: "head1", headRepo: REPO, baseRef: "main", labels: [] as string[] };
+
+  const turnedOff: [string, (r: RepoConfig) => { repo: RepoConfig | undefined; settings: ReturnType<typeof settings> }, RegExp][] = [
+    ["mergeEnabled off", (r) => ({ repo: r, settings: settings({ mergeEnabled: false }) }), /merging is turned off/],
+    ["merge off", (r) => ({ repo: { ...r, merge: false }, settings: settings() }), /merging is turned off/],
+    ["disabled", (r) => ({ repo: { ...r, enabled: false }, settings: settings() }), /removed or disabled/],
+    ["removed", () => ({ repo: undefined, settings: settings() }), /removed or disabled/],
+  ];
+  it.each(turnedOff)("%s during the run: nothing merges", async (_what, now, outcome) => {
+    const t = setup({ checks: pass });
+    const config = repo(ONE);
+    t.deps.current = () => now(config);
+    const run = await executeJob(t.deps, config, settings(), t.job, new AbortController().signal);
+    expect(run.status).toBe("passed");
+    expect(run.outcome).toMatch(outcome);
+    expect(t.merged).toEqual([]);
+  });
+
+  it("the do-not-merge label as it is configured now holds the merge", async () => {
+    const t = setup({ checks: pass });
+    const config = repo(ONE);
+    t.deps.github!.getPullRequest = async () => ({ ...PR, labels: ["hold"] });
+    t.deps.current = () => ({ repo: { ...config, doNotMergeLabel: "hold" }, settings: settings() });
+    const run = await executeJob(t.deps, config, settings(), t.job, new AbortController().signal);
+    expect(run.status).toBe("passed");
+    expect(run.outcome).toBe("Not merged: labelled hold");
+    expect(t.merged).toEqual([]);
+  });
+
+  it("a stage turned on during the run must pass first: the head is checked again", async () => {
+    const t = setup({ checks: pass });
+    const config = repo(ONE);
+    const later = repo([...ONE, { id: "review", mode: "async" }]);
+    t.deps.current = () => ({ repo: later, settings: settings() });
+    const run = await executeJob(t.deps, config, settings(), t.job, new AbortController().signal);
+    expect(run.status).toBe("requeued");
+    expect(t.requeued).toEqual(["5:review turned on"]);
+    expect(t.merged).toEqual([]);
+    // A stage turned off meanwhile changes nothing: what is on now passed.
+    const u = setup({ checks: pass, review: pass });
+    u.deps.current = () => ({ repo: config, settings: settings() });
+    expect((await executeJob(u.deps, later, settings(), u.job, new AbortController().signal)).status).toBe("merged");
+  });
+
+  it("a check cancelled while the gate reads the pull request does not merge, nor is it queued again", async () => {
+    for (const moved of [false, true]) {
+      const t = setup({ checks: pass }, { currentBaseSha: moved ? "base2" : "base1" });
+      const abort = new AbortController();
+      t.deps.github!.getPullRequest = async () => {
+        abort.abort("cancelled");
+        return PR;
+      };
+      const run = await executeJob(t.deps, repo(ONE), settings(), t.job, abort.signal);
+      expect(run.status).toBe("cancelled");
+      expect(t.merged).toEqual([]);
+      expect(t.requeued).toEqual([]);
+      expect(t.last("checks")).toBe("reviewbot/checks=failure:Cancelled by admin");
+    }
+  });
+
+  it("a shutdown while at the gate still merges a run that passed everything", async () => {
+    const t = setup({ checks: pass });
+    const abort = new AbortController();
+    t.deps.github!.getPullRequest = async () => {
+      abort.abort("shutdown");
+      return PR;
+    };
+    const run = await executeJob(t.deps, repo(ONE), settings(), t.job, abort.signal);
+    expect(run.status).toBe("merged");
+  });
+
+  it("a read of the gate that fails once is tried again: the run still merges", async () => {
+    const t = setup({ checks: pass });
+    t.deps.gateRetryMs = 1;
+    let fails = 1;
+    t.deps.github!.getBranchSha = async () => {
+      if (fails-- > 0) throw new Error("HTTP 502");
+      return "base1";
+    };
+    const run = await executeJob(t.deps, repo(ONE), settings(), t.job, new AbortController().signal);
+    expect(run.status).toBe("merged");
+    expect(t.merged).toEqual(["5@head1"]);
+  });
+
+  it("a merge that answered with an error: merged if GitHub merged it, checked again if the base moved, else an error", async () => {
+    const outcomes: [Partial<typeof PR> & { merged?: boolean }, string, string, string][] = [
+      [{ state: "closed", merged: true }, "base1", "merged", ""],
+      [{}, "base2", "requeued", "5:main moved"],
+      [{}, "base1", "error", ""],
+    ];
+    for (const [after, base, status, requeued] of outcomes) {
+      const t = setup({ checks: pass });
+      t.deps.gateRetryMs = 1;
+      let merging = false;
+      t.deps.github!.getPullRequest = async () => (merging ? { ...PR, ...after } : PR);
+      t.deps.github!.getBranchSha = async () => (merging ? base : "base1");
+      t.deps.github!.mergePullRequest = async () => {
+        merging = true;
+        throw new Error("HTTP 502: the merge timed out");
+      };
+      const run = await executeJob(t.deps, repo(ONE), settings(), t.job, new AbortController().signal);
+      expect(run.status).toBe(status);
+      expect(t.requeued).toEqual(requeued ? [requeued] : []);
+    }
+  });
+});
+
+describe("a stale test merge (refs/pull/N/head names another commit)", () => {
+  const ONE = [{ id: "checks", mode: "async" as const }];
+  const PR = { repo: REPO, number: 5, state: "open", draft: false, headSha: "head1", headRepo: REPO, baseRef: "main", labels: [] as string[] };
+
+  it("the pull request's head is this one (the ref lags): checked again shortly, once; then an error, never pending", async () => {
+    const t = setup({ checks: pass }, { stale: true });
+    const delays: (number | undefined)[] = [];
+    t.deps.requeue = (job, why, delayMs) => {
+      t.requeued.push(`${job.number}:${why}`);
+      delays.push(delayMs);
+    };
+    const run = await executeJob(t.deps, repo(ONE), settings(), t.job, new AbortController().signal);
+    expect(run.status).toBe("stale");
+    expect(t.requeued).toEqual([`5:${REF_LAG_REASON}`]);
+    expect(delays[0]).toBeGreaterThan(0);
+    expect(t.last("checks")).toMatch(/=pending:GitHub had not updated/);
+    // The second time it is not queued again: rerun_pr is the way.
+    const again = await executeJob(t.deps, repo(ONE), settings(), { ...t.job, reason: REF_LAG_REASON }, new AbortController().signal);
+    expect(again.status).toBe("stale");
+    expect(t.requeued).toHaveLength(1);
+    expect(t.last("checks")).toMatch(/=error:GitHub did not update/);
+  });
+
+  it("the pull request could not be read: checked again shortly, once, like a lagging ref; never called a changed head", async () => {
+    const t = setup({ checks: pass }, { stale: true });
+    const offered: string[] = [];
+    t.deps.offer = (pr) => offered.push(pr.headSha);
+    t.deps.github!.getPullRequest = async () => {
+      throw new Error("gh: HTTP 502");
+    };
+    const run = await executeJob(t.deps, repo(ONE), settings(), t.job, new AbortController().signal);
+    expect(run.status).toBe("stale");
+    expect(t.requeued).toEqual([`5:${REF_LAG_REASON}`]);
+    expect(t.last("checks")).toBe("reviewbot/checks=pending:The pull request could not be read; checking again shortly");
+    const again = await executeJob(t.deps, repo(ONE), settings(), { ...t.job, reason: REF_LAG_REASON }, new AbortController().signal);
+    expect(again.status).toBe("stale");
+    expect(t.requeued).toHaveLength(1);
+    expect(t.last("checks")).toBe("reviewbot/checks=error:Not checked: the pull request could not be read; rerun_pr checks it again");
+    expect(offered).toEqual([]);
+  });
+
+  it("the pull request has another head now: that head is offered to the queue, this one is not left pending", async () => {
+    for (const head of ["head2", "head0"]) {
+      const t = setup({ checks: pass }, { stale: true });
+      const offered: string[] = [];
+      t.deps.offer = (pr, why) => offered.push(`${pr.number}@${pr.headSha}:${why}`);
+      t.deps.github!.getPullRequest = async () => ({ ...PR, headSha: head });
+      const run = await executeJob(t.deps, repo(ONE), settings(), t.job, new AbortController().signal);
+      expect(run.status).toBe("stale");
+      expect(offered).toEqual([`5@${head}:head changed before a check started`]);
+      expect(t.requeued).toEqual([]);
+      expect(t.last("checks")).toBe("reviewbot/checks=error:Not checked: the pull request's head changed");
+    }
   });
 });

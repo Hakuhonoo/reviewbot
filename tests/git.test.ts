@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { addWorktree, buildTestMerge, changedFilesPath, mergeOnBase, removeWorktree, repoDir, withRepoLock } from "../src/core/git.js";
+import { addWorktree, buildTestMerge, changedFiles, changedFilesPath, chownTree, mergeOnBase, refreshWorktreeIndex, removeWorktree, repoDir, withRepoLock } from "../src/core/git.js";
 import { repoCacheDir } from "../src/core/repo-cache.js";
 import { loadEnv } from "../src/env.js";
 
@@ -209,5 +209,69 @@ describe("git in a step: what the runner can do in its worktree", { timeout: 30_
     await removeWorktree(t.env, "acme/app", tree);
     expect(existsSync(path.join(cache, ".eslintcache"))).toBe(true);
     rmSync(t.root, { recursive: true, force: true });
+  });
+});
+
+describe("giving a worktree to the runner", { timeout: 30_000 }, () => {
+  /** A fake file system: `kinds` maps a path to what lstat says it is; records every chown. */
+  function fakeFs(kinds: Record<string, "dir" | "file" | "link">, children: Record<string, string[]>) {
+    const chowned: string[] = [];
+    const stated: string[] = [];
+    return {
+      chowned,
+      stated,
+      fs: {
+        lstatSync: (p: string) => {
+          stated.push(p);
+          if (!kinds[p]) throw new Error(`ENOENT ${p}`);
+          return { isDirectory: () => kinds[p] === "dir" };
+        },
+        lchownSync: (p: string) => void chowned.push(p),
+        readdirSync: (p: string) => children[p] ?? [],
+      },
+    };
+  }
+
+  it("a link in the tree (to /data, to /, dangling) is given away itself, never what it points to, and never walked into", () => {
+    const tree = path.join("w", "t1");
+    const at = (...parts: string[]) => path.join(tree, ...parts);
+    const kinds = { [tree]: "dir", [at("src")]: "dir", [at("src", "a.ts")]: "file", [at("data")]: "link", [at("root")]: "link", [at("dangling")]: "link" } as const;
+    const { fs, chowned, stated } = fakeFs(kinds, { [tree]: ["src", "data", "root", "dangling"], [at("src")]: ["a.ts"], [at("data")]: ["ai-keys.json"] });
+    chownTree(tree, 1500, 1500, fs);
+    expect(chowned.sort()).toEqual([tree, at("data"), at("dangling"), at("root"), at("src"), at("src", "a.ts")].sort());
+    // Nothing behind a link was even looked at.
+    expect(stated.some((p) => p.includes("ai-keys.json"))).toBe(false);
+  });
+
+  it("the index refresh never reads a .git the pull request's code put into the tree", async () => {
+    const t = setup();
+    const merge = (await buildTestMerge(t.env, "acme/app", "main", 1, t.head)) as { mergeSha: string };
+    const tree = await addWorktree(t.env, "acme/app", "t1", merge.mergeSha);
+    const gitDir = git(tree, "rev-parse", "--absolute-git-dir");
+    // A step replaces the tree's .git with a repository of its own, with a command in its config.
+    const marker = path.join(t.env.workDir, "pwned");
+    rmSync(path.join(tree, ".git"), { recursive: true, force: true });
+    mkdirSync(path.join(tree, ".git", "objects"), { recursive: true });
+    mkdirSync(path.join(tree, ".git", "refs"));
+    writeFileSync(path.join(tree, ".git", "HEAD"), "ref: refs/heads/evil\n");
+    const command = `node -e "require('fs').writeFileSync(${JSON.stringify(marker)}, 'x')"`.replace(/\\/g, "/");
+    writeFileSync(path.join(tree, ".git", "config"), `[core]\n\trepositoryformatversion = 0\n\tfsmonitor = ${command}\n`);
+    const result = await refreshWorktreeIndex(gitDir, tree);
+    expect(result.code).toBe(0);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("the list of changed files is complete, however long (no 200 KB output cut)", async () => {
+    const t = setup();
+    // 3000 paths of ~100 characters (300 KB), all one blob, made without files on disk.
+    const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: t.clone, input: "x\n", encoding: "utf8" }).trim();
+    const names = Array.from({ length: 3000 }, (_, i) => `${String(i).padStart(5, "0")}-${"x".repeat(94)}.txt`);
+    const tree = execFileSync("git", ["mktree"], { cwd: t.clone, input: names.map((n) => `100644 blob ${blob}\t${n}\n`).join(""), encoding: "utf8" }).trim();
+    const empty = execFileSync("git", ["mktree"], { cwd: t.clone, input: "", encoding: "utf8" }).trim();
+    const base = git(t.clone, "commit-tree", empty, "-m", "base");
+    const merge = git(t.clone, "commit-tree", tree, "-p", base, "-m", "big");
+    const files = await changedFiles(t.clone, merge);
+    expect(files).toHaveLength(3000);
+    expect(files[0]).toBe(names[0]);
   });
 });

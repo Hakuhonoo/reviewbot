@@ -42,6 +42,22 @@ describe("which pull requests run", () => {
     expect(pullRequestFromEvent("pull_request", { action: "opened" })).toBeNull();
   });
 
+  it("reads closed and converted_to_draft events as pull requests that are no longer eligible", () => {
+    const payload = (action: string, state = "open", draft = false) => ({
+      action,
+      repository: { full_name: REPO },
+      pull_request: { number: 7, state, draft, head: { sha: "f00", repo: { full_name: REPO } }, base: { ref: "main" }, labels: [] },
+    });
+    const closed = pullRequestFromEvent("pull_request", payload("closed", "closed"));
+    expect(closed).toMatchObject({ number: 7, state: "closed" });
+    expect(isEligiblePullRequest(closed!, REPO, "main")).toBe(false);
+    // Whatever the payload's fields say, the action decides.
+    expect(isEligiblePullRequest(pullRequestFromEvent("pull_request", payload("closed"))!, REPO, "main")).toBe(false);
+    const draft = pullRequestFromEvent("pull_request", payload("converted_to_draft"));
+    expect(draft).toMatchObject({ number: 7, draft: true });
+    expect(isEligiblePullRequest(draft!, REPO, "main")).toBe(false);
+  });
+
   it("a pull request moved onto another base branch is a new head to check; other edits are not", () => {
     const edited = (changes: Record<string, unknown> | undefined, base = "main") => ({
       action: "edited",
@@ -112,6 +128,17 @@ describe("merge decision", () => {
     expect(mergeDecision({ ...base, current: pr({ headSha: "def456" }) }).reason).toMatch(/new commits/);
     expect(mergeDecision({ ...base, current: pr({ labels: ["do-not-merge"] }) }).merge).toBe(false);
     expect(mergeDecision({ ...base, current: pr({ draft: true }) }).merge).toBe(false);
+  });
+
+  it("sees the do-not-merge label whatever its case and spaces (GitHub label names are case-insensitive)", () => {
+    for (const label of ["Do-Not-Merge", "DO-NOT-MERGE", " do-not-merge "]) {
+      expect(mergeDecision({ ...base, current: pr({ labels: [label] }) })).toMatchObject({ merge: false, reason: "labelled do-not-merge" });
+      expect(gateChecks({ ...base, current: pr({ labels: [label] }) }).noLabel).toBe(false);
+    }
+    expect(mergeDecision({ ...base, doNotMergeLabel: "Hold ", current: pr({ labels: ["hold"] }) }).merge).toBe(false);
+    // Another label, or no label configured, does not hold the merge.
+    expect(mergeDecision({ ...base, current: pr({ labels: ["do-not-merge-yet"] }) }).merge).toBe(true);
+    expect(mergeDecision({ ...base, doNotMergeLabel: "", current: pr({ labels: [""] }) }).merge).toBe(true);
   });
 
   it("the gate checklist names each failed condition and is all true only when the merge is allowed", () => {

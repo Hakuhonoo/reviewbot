@@ -1,6 +1,6 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createWriteStream, existsSync, readdirSync, readFileSync, type Dirent } from "node:fs";
+import { closeSync, constants, createWriteStream, existsSync, fstatSync, openSync, readdirSync, readSync, type Dirent } from "node:fs";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Transform } from "node:stream";
@@ -18,8 +18,16 @@ import { createGzip } from "node:zlib";
 
 const LOCKFILES = ["package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb"];
 
-/** The lockfiles of a workspace, as paths relative to it, sorted; never inside node_modules or .git, never through a link. */
-export function lockfilesIn(tree: string, dir = ""): string[] {
+/** The most entries looked at for lockfiles: a workspace past it is not sent to a helper at all. */
+export const MAX_WALK = 200_000;
+/** The largest lockfile read. */
+const MAX_LOCKFILE = 64 * 1024 * 1024;
+
+/**
+ * The lockfiles of a workspace, as paths relative to it, sorted; never inside node_modules or .git,
+ * never through a link. Throws past MAX_WALK entries (the stage then runs here).
+ */
+export function lockfilesIn(tree: string, dir = "", seen = { n: 0 }, max = MAX_WALK): string[] {
   const out: string[] = [];
   let entries: Dirent[];
   try {
@@ -27,12 +35,41 @@ export function lockfilesIn(tree: string, dir = ""): string[] {
   } catch {
     return out;
   }
+  seen.n += entries.length;
+  if (seen.n > max) throw new Error(`the workspace has more than ${max} files outside node_modules`);
   for (const e of entries) {
     const rel = dir ? `${dir}/${e.name}` : e.name;
-    if (e.isDirectory() && e.name !== "node_modules" && e.name !== ".git") out.push(...lockfilesIn(tree, rel));
+    if (e.isDirectory() && e.name !== "node_modules" && e.name !== ".git") out.push(...lockfilesIn(tree, rel, seen, max));
     else if (e.isFile() && LOCKFILES.includes(e.name)) out.push(rel);
   }
   return out.sort();
+}
+
+const NOFOLLOW = constants.O_NOFOLLOW ?? 0;
+const NONBLOCK = constants.O_NONBLOCK ?? 0;
+
+/**
+ * A lockfile's bytes, read as pull request code left it: never through a link put there since the
+ * walk (O_NOFOLLOW), never waiting on a named pipe (O_NONBLOCK, then refused as not a file), never
+ * more than MAX_LOCKFILE.
+ */
+export function readLockfile(file: string): Buffer {
+  const fd = openSync(file, constants.O_RDONLY | NOFOLLOW | NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error(`${path.basename(file)} is not a file`);
+    if (stat.size > MAX_LOCKFILE) throw new Error(`${path.basename(file)} is larger than ${MAX_LOCKFILE / 1024 / 1024} MB`);
+    const out = Buffer.alloc(stat.size);
+    let at = 0;
+    while (at < out.length) {
+      const n = readSync(fd, out, at, out.length - at, at);
+      if (n === 0) break;
+      at += n;
+    }
+    return out.subarray(0, at);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /**
@@ -49,7 +86,7 @@ export function depsKey(tree: string, scope: string, node = process.version, pla
   // A lockfile without node_modules beside it (yarn PnP, a stage that installs itself): nothing goes apart.
   if (!found.some((f) => existsSync(path.join(tree, path.dirname(f), "node_modules")))) return null;
   const hash = createHash("sha256").update(`${scope.toLowerCase()}\n${node}\n${platform}\n`);
-  for (const f of found) hash.update(`${f}\n`).update(readFileSync(path.join(tree, f)));
+  for (const f of found) hash.update(`${f}\n`).update(readLockfile(path.join(tree, f)));
   return hash.digest("hex");
 }
 

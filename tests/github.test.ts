@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { lastOwnReport, lastReport } from "../src/core/github.js";
+import { getStatuses, lastOwnReport, lastReport, latestStatuses, setStatus } from "../src/core/github.js";
+import { needsRun } from "../src/core/decisions.js";
 import { runOk } from "../src/core/run.js";
 import { formatMarker } from "../src/core/retry.js";
 
@@ -39,5 +40,28 @@ ${formatMarker({ workflow: "0123456789ab", failed: [{ stage: `s${n}` }] })}`;
       return options?.keepAll ? text : text.slice(-200_000);
     });
     expect(await lastReport("acme/app", 18)).toContain(`{"s":"s9"}`);
+  });
+});
+
+describe("the statuses of a commit", () => {
+  it("reads the combined status, every page: an early stage's final status is found behind 100 progress statuses", async () => {
+    vi.mocked(runOk).mockImplementation(async (_command, args, options) => {
+      // The combined status: the latest status per context, in pages.
+      expect(args).toContain("repos/acme/app/commits/abc/status?per_page=100");
+      expect(args).toContain("--paginate");
+      expect(options?.timeoutMs).toBeGreaterThan(0);
+      return JSON.stringify([{ statuses: [{ context: "reviewbot/review", state: "success" }] }, { statuses: [{ context: "reviewbot/lint", state: "success" }] }]);
+    });
+    const latest = await getStatuses("acme/app", "abc");
+    expect(latest.get("reviewbot/lint")).toBe("success");
+    expect(needsRun(latest, ["lint", "review"])).toBe(false);
+    // Taken as they come, a context seen twice keeps its first (latest) state.
+    expect(latestStatuses([{ statuses: [{ context: "a", state: "failure" }] }, { statuses: [{ context: "a", state: "pending" }] }]).get("a")).toBe("failure");
+  });
+
+  it("posts a status with a time limit: a hanging gh call does not hold a stage step", async () => {
+    vi.mocked(runOk).mockResolvedValue("");
+    await setStatus("acme/app", "abc", "reviewbot/lint", "pending", "Running");
+    expect(vi.mocked(runOk).mock.calls.at(-1)?.[2]?.timeoutMs).toBeGreaterThan(0);
   });
 });

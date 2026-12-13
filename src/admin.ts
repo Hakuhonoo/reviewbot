@@ -27,6 +27,7 @@ import type { Bot } from "./core/bot.js";
 import type { RunFilter, RunFilterStatus, RunStore } from "./core/runs.js";
 import type { Updater, UpdaterAction } from "./updater/channel.js";
 import type { DatabaseServers } from "./core/databases.js";
+import { peakSpans } from "./core/busy.js";
 import { detectDatabases } from "./core/detect.js";
 import { readRepoFile } from "./core/github.js";
 import { DATABASE_KINDS, databaseSchema, type DatabaseKind } from "./config/schema.js";
@@ -35,11 +36,12 @@ import { reviewbotInstaller } from "./helpers/install.js";
 import { peerCertificate, sameFingerprint } from "./helpers/tls.js";
 import { decodeHelperKey, encodeHelperKey, type HelperKey } from "./helpers/mode.js";
 import type { HelperRuntimeStatus } from "./helpers/agent.js";
+import type { HelperActivity } from "./helpers/journal.js";
 import { stageSlots } from "./core/stage-slots.js";
 import { containerCpus, containerLimitMb, stageBudgetMb, stageKey } from "./core/stage-stats.js";
 import type { LimitsWriter } from "./updater/limits.js";
 import { cpus as machineCpus, totalmem } from "node:os";
-import { shardStats } from "./core/shard-stats.js";
+import { placeKey, shardStats } from "./core/shard-stats.js";
 
 export const RUN_FILTER_STATUSES: readonly RunFilterStatus[] = ["running", "merged", "passed", "failed", "error", "cancelled", "superseded", "stale", "conflict", "requeued", "not_reviewed"];
 
@@ -78,21 +80,86 @@ export class Admin {
     return { hours, counts: this.runs.stats(Date.now() - hours * 3600_000) };
   }
 
+  /**
+   * The Today strip of the Helpers page: the places each computer's stages held over the last
+   * `hours` (src/core/busy.ts), how many places each has, and when each helper was online. The
+   * browser sorts the spans into its own day's 15-minute cells. `historyFrom`: the run history is
+   * full and starts there (earlier is unknown, not idle). This computer's places: `maxParallelStages`,
+   * or with no count set the most stages it ran at once in that time (`estimated`).
+   */
+  helpersBusy(hours = 26) {
+    const now = Date.now();
+    const since = now - hours * 3600_000;
+    const spans = this.runs.busy(since);
+    const set = this.config.get().settings.maxParallelStages;
+    const online = this.helperStore?.onlineSince(since);
+    const helpers = this.helperStore?.list(this.helperPort?.version ?? "") ?? [];
+    return {
+      now,
+      since,
+      historyFrom: this.historyFrom(since),
+      here: { capacity: set || peakSpans(spans.here, now), estimated: !set, spans: spans.here },
+      onlineFrom: online?.from ?? now,
+      helpers: helpers.map((h) => ({ id: h.id, capacity: h.capacity, online: online?.helpers[h.id] ?? [], spans: spans.helpers[h.id] ?? [] })),
+    };
+  }
+
+  /** When the run history starts, if it is full and starts after `since` (older runs were deleted). */
+  private historyFrom(since: number): number | null {
+    const full = this.runs.count() >= this.config.get().settings.historyLimit;
+    const oldest = full ? this.runs.list({ offset: this.runs.count() - 1, limit: 1 })[0] : undefined;
+    return oldest && oldest.startedAt > since ? oldest.startedAt : null;
+  }
+
+  /**
+   * The runs that ended over the last `days`, for the overview's activity map. `historyFrom` is set
+   * when the history is full (settings.historyLimit), so older runs were deleted: the map is
+   * incomplete before that time.
+   */
+  runActivity(days = 7) {
+    const since = Date.now() - days * 24 * 3600_000;
+    return { days, since, historyFrom: this.historyFrom(since), runs: this.runs.activity(since) };
+  }
+
   getRun(id: string) {
     const run = this.runs.get(id);
     if (!run) throw new Error(`No run ${id}`);
     return { ...run, logs: this.runs.logStreams(id) };
   }
 
-  /** The run once it is no longer `running`, or as it is after `seconds`. */
-  async waitForRun(id: string, seconds: number, pollMs = 2000) {
-    const until = Date.now() + seconds * 1000;
-    let run = this.getRun(id);
-    while (run.status === "running" && Date.now() < until) {
-      await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, Math.max(until - Date.now(), 0))));
-      run = this.getRun(id);
+  /** Who waits for which run to end (waitForRun); one listener on the run store serves them all. */
+  private readonly runWaiters = new Map<string, Set<() => void>>();
+  private listening = false;
+
+  /**
+   * The run once it is no longer `running`, or as it is after `seconds`, or when `signal` aborts (the
+   * caller went away). Woken by the run store's event when the run is saved, not by polling.
+   */
+  async waitForRun(id: string, seconds: number, signal?: AbortSignal) {
+    const run = this.getRun(id);
+    if (run.status !== "running" || seconds <= 0 || signal?.aborted) return run;
+    if (!this.listening) {
+      this.listening = true;
+      this.runs.on("run", (saved: { id: string; status: string }) => {
+        if (saved.status === "running") return;
+        for (const wake of this.runWaiters.get(saved.id) ?? []) wake();
+      });
     }
-    return run;
+    await new Promise<void>((resolve) => {
+      const waiters = this.runWaiters.get(id) ?? new Set<() => void>();
+      this.runWaiters.set(id, waiters);
+      const wake = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", wake);
+        waiters.delete(wake);
+        if (!waiters.size && this.runWaiters.get(id) === waiters) this.runWaiters.delete(id);
+        resolve();
+      };
+      const timer = setTimeout(wake, seconds * 1000);
+      waiters.add(wake);
+      signal?.addEventListener("abort", wake, { once: true });
+    });
+    return this.getRun(id);
   }
 
   getLog(id: string, stream: string, bytes = 64 * 1024) {
@@ -177,11 +244,11 @@ export class Admin {
 
   // ---------- helper mode: this ReviewBot works as a helper of another one (src/helpers/mode.ts) ----------
 
-  private helperRuntime: { status: () => HelperRuntimeStatus; leave: () => void } | null = null;
+  private helperRuntime: { status: () => HelperRuntimeStatus; leave: () => void; activity?: () => HelperActivity } | null = null;
   private helperModeSwitch: { enter: (key: HelperKey) => Promise<void> } | null = null;
 
   /** Set in helper mode: what the helper does, and leaving it. */
-  attachHelperMode(runtime: { status: () => HelperRuntimeStatus; leave: () => void }): void {
+  attachHelperMode(runtime: { status: () => HelperRuntimeStatus; leave: () => void; activity?: () => HelperActivity }): void {
     this.helperRuntime = runtime;
   }
 
@@ -194,6 +261,11 @@ export class Admin {
   helperMode(): ({ on: true } & HelperRuntimeStatus) | { on: false; repos: number } {
     if (this.helperRuntime) return { on: true, ...this.helperRuntime.status() };
     return { on: false, repos: this.config.get().repos.length };
+  }
+
+  /** In helper mode: its last days (the stages it ran, when it was in touch); null otherwise. */
+  helperActivity(): HelperActivity | null {
+    return this.helperRuntime?.activity?.() ?? null;
   }
 
   /** The helper status for /healthz (busy while it runs a stage); null when not a helper. */
@@ -297,6 +369,7 @@ export class Admin {
 
   removeHelper(id: string): { ok: true } {
     this.requireHelpers().store.remove(id);
+    shardStats.forgetPlace(placeKey({ kind: "helper", id }));
     return { ok: true };
   }
 
@@ -521,6 +594,8 @@ export class Admin {
     this.config.update((c) => {
       c.repos = c.repos.filter((r) => r.repo !== current.repo);
     });
+    const prefix = stageKey(current.repo, "");
+    shardStats.forgetStages((key) => key.startsWith(prefix));
   }
 
   listStages(name: string) {
@@ -559,6 +634,7 @@ export class Admin {
       repo.stages = repo.stages.filter((s) => s.id !== id);
       repo.acknowledgedSharing = pruneSharing(repo);
     });
+    shardStats.forgetStages((key) => key === stageKey(current.repo, id));
     return this.listStages(name);
   }
 

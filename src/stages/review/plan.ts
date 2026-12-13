@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { ReviewComment, ReviewVerdict } from "./verdict.js";
 
 /**
@@ -40,6 +41,37 @@ export function isReviewed(file: ChangedFile, skip: readonly RegExp[]): boolean 
   return !file.binary && !skip.some((re) => re.test(file.path));
 }
 
+/**
+ * Formats that are binary by nature and run no code: images, fonts, audio and video, PDF. git's own
+ * "binary" says only that a file has a NUL byte or a `-diff` attribute, which a pull request controls
+ * (a NUL byte in a comment at the top of a script that still runs). Executables, archives, WebAssembly and anything
+ * else are not on this list.
+ */
+export const BINARY_EXTENSIONS = new Set([
+  "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "ico", "icns", "tif", "tiff", "psd", "heic",
+  "woff", "woff2", "ttf", "otf", "eot",
+  "mp3", "mp4", "m4a", "wav", "ogg", "oga", "flac", "webm", "mov", "avi", "mkv",
+  "pdf",
+]);
+
+/**
+ * Changed files git treats as binary that are of no known binary format (BINARY_EXTENSIONS) and no
+ * skip pattern names: nothing reads them, so the review cannot pass them (a person decides).
+ */
+export function unknownBinaries(files: readonly ChangedFile[], skip: readonly RegExp[]): string[] {
+  const known = (p: string) => BINARY_EXTENSIONS.has(path.posix.extname(p).slice(1).toLowerCase());
+  return files.filter((f) => f.binary && !known(f.path) && !skip.some((re) => re.test(f.path))).map((f) => f.path);
+}
+
+/** The review with the binary files nobody read (unknownBinaries): not reviewed, whatever the batches said. */
+export function withUnknownBinaries(review: ReviewVerdict, files: readonly string[]): ReviewVerdict {
+  if (!files.length) return review;
+  const shown = files.slice(0, 5).map((f) => `\`${f.replace(/`/g, "'")}\``).join(", ");
+  const more = files.length > 5 ? ` +${files.length - 5}` : "";
+  const line = `Not fully reviewed: ${files.length} changed file(s) git treats as binary, of no known binary format (${shown}${more}); merge by hand after a look.`;
+  return { ...review, verdict: "not_reviewed", summary: `${line}\n${review.summary}` };
+}
+
 export type Batch = { index: number; files: string[]; estimatedLines: number };
 
 /**
@@ -65,8 +97,22 @@ export function planBatches(files: readonly ChangedFile[], skip: readonly RegExp
 const NPM_REGISTRY = "https://registry.npmjs.org/";
 
 /**
+ * The tarball the registry serves for one package version: `<registry><name>/-/<name without its
+ * scope>-<version>.tgz`.
+ */
+const registryTarball = (name: string, version: string) => `${NPM_REGISTRY}${name}/-/${name.split("/").pop()}-${version}.tgz`;
+
+/** The package name of a `packages` key: what follows the last `node_modules/` (`@scope/name` or `name`). */
+function packageNameOf(key: string): string | null {
+  const at = key.lastIndexOf("node_modules/");
+  return at < 0 ? null : key.slice(at + "node_modules/".length) || null;
+}
+
+/**
  * A skipped package-lock.json is checked here instead: a `resolved` URL that points anywhere but the
- * npm registry can pull an arbitrary tarball. Fails closed: anything it cannot read is an issue.
+ * npm registry can pull an arbitrary tarball. Anyone can publish to the registry, so a URL there must
+ * also be the tarball of the very package and version the entry names (its key, or `name` for an
+ * alias), and carry an `integrity`. Fails closed: anything it cannot read is an issue.
  */
 export function lockfileRegistryIssues(lockText: string | null): string[] {
   if (lockText === null) return ["package-lock.json was deleted"];
@@ -84,9 +130,20 @@ export function lockfileRegistryIssues(lockText: string | null): string[] {
     const resolved = (entry as { resolved?: unknown }).resolved;
     if (resolved !== undefined && (typeof resolved !== "string" || !resolved.startsWith(NPM_REGISTRY))) {
       issues.push(`${name || "(root)"} resolves to ${String(resolved)}`);
+      return false;
     }
+    return resolved !== undefined;
   };
-  for (const [name, entry] of Object.entries(lock.packages as Record<string, unknown>)) check(name, entry);
+  for (const [key, entry] of Object.entries(lock.packages as Record<string, unknown>)) {
+    if (!check(key, entry)) continue;
+    const { resolved, version, integrity, name } = entry as { resolved: string; version?: unknown; integrity?: unknown; name?: unknown };
+    const pkg = typeof name === "string" ? name : packageNameOf(key);
+    if (!pkg || typeof version !== "string" || resolved !== registryTarball(pkg, version)) {
+      issues.push(`${key} resolves to ${resolved}, which is not the tarball of ${pkg ?? "(no package name)"}@${typeof version === "string" ? version : "(no version)"}`);
+    } else if (typeof integrity !== "string" || !integrity) {
+      issues.push(`${key} has no integrity`);
+    }
+  }
   // The legacy `dependencies` tree (still written next to `packages` in v2) is checked as well.
   const walk = (deps: unknown, prefix: string) => {
     if (!deps || typeof deps !== "object") return;
@@ -130,7 +187,16 @@ export type Unavailable = { reason: string; retryAfterMs?: number };
  * `provider`: the id of the provider whose answer this is (set by the review stage). `handedOver`:
  * the providers that could not review this batch before it, with why, first to last.
  */
-export type BatchResult = { batch: Batch; review: ReviewVerdict; fullyRead: boolean; unavailable?: Unavailable; provider?: string; handedOver?: { provider: string; reason: string }[] };
+export type BatchResult = {
+  batch: Batch;
+  review: ReviewVerdict;
+  fullyRead: boolean;
+  unavailable?: Unavailable;
+  provider?: string;
+  handedOver?: { provider: string; reason: string }[];
+  /** The answer hit the provider's output limit (maxOutputTokens): asking again with the same limit would not help. */
+  outputLimit?: boolean;
+};
 
 /**
  * One batch verdict from its attempts. Coverage adds up over attempts, so findings must too: any

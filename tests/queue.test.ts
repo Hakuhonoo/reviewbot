@@ -78,6 +78,36 @@ describe("job queue", () => {
     expect(h.order).toEqual(["1@a", "1@a2"]);
   });
 
+  it("the branch going back to the commit whose check a newer one superseded: that commit is checked again", async () => {
+    const h = harness();
+    const queue = new JobQueue(h.work);
+    queue.enqueue(job(1, "a"));
+    // A push of b supersedes the check of a; then b is undone with a force-push back to a (the
+    // caller read the pull request: a is its head now).
+    expect(queue.enqueue(job(1, "b"))).toBe(true);
+    expect(queue.enqueue(job(1, "a"), "webhook", true)).toBe(true);
+    expect(queue.waiting.map((j) => j.sha)).toEqual(["a"]);
+    expect(queue.isSuperseded({ repo: R, number: 1, sha: "a" })).toBe(false);
+    await h.release();
+    await h.release();
+    await queue.idle();
+    // b never runs; a runs again after its stopped check ended.
+    expect(h.order).toEqual(["1@a", "1@a"]);
+  });
+
+  it("a repeated or late event for the commit being checked never replaces the newer commit waiting", async () => {
+    const h = harness();
+    const queue = new JobQueue(h.work);
+    queue.enqueue(job(1, "a"));
+    expect(queue.enqueue(job(1, "b"))).toBe(true);
+    expect(queue.enqueue(job(1, "a"))).toBe(false);
+    expect(queue.waiting.map((j) => j.sha)).toEqual(["b"]);
+    await h.release();
+    await h.release();
+    await queue.idle();
+    expect(h.order).toEqual(["1@a", "1@b"]);
+  });
+
   it("a recheck never overwrites a newer commit that is already waiting", async () => {
     const h = harness();
     const queue = new JobQueue(h.work);

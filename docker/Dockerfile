@@ -40,16 +40,36 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends gh \
   && rm -rf /var/lib/apt/lists/*
 
+# The gh-webhook extension (`gh webhook forward`, see docker/entrypoint.sh) for root, who runs the
+# bot: in the image, pinned and checked, so a new container (every self-update) needs no download
+# from GitHub before it starts, and no token. The entrypoint installs it only if this is missing.
+ARG GH_WEBHOOK_VERSION=v0.2.0
+RUN arch="$(dpkg --print-architecture)" \
+  && case "$arch" in \
+       amd64) sum=685b6ff3106c76619c0203a4de6e0a1dfc9b229179c1c69afc26ecf766782683 ;; \
+       arm64) sum=2d213a3d6858ed7602b2564e9a407da80b011775913524d982f60e26b6720a47 ;; \
+       *) echo "no pinned gh-webhook for $arch" >&2; exit 1 ;; \
+     esac \
+  && dir=/root/.local/share/gh/extensions/gh-webhook \
+  && mkdir -p "$dir" \
+  && curl -fsSL "https://github.com/cli/gh-webhook/releases/download/${GH_WEBHOOK_VERSION}/linux-${arch}" -o "$dir/gh-webhook" \
+  && echo "$sum  $dir/gh-webhook" | sha256sum -c - \
+  && chmod 755 "$dir/gh-webhook" \
+  && printf 'owner: cli\nname: gh-webhook\nhost: github.com\ntag: %s\nispinned: true\npath: %s\n' "$GH_WEBHOOK_VERSION" "$dir/gh-webhook" > "$dir/manifest.yml"
+
 COPY --from=build /provider-install /tmp/provider-install
 RUN for f in /tmp/provider-install/*.sh; do \
       [ -e "$f" ] || continue; echo "AI provider $(basename "$f" .sh): install.sh"; sh "$f"; \
     done && rm -rf /tmp/provider-install
 
 # Pull request code runs as `runner`, AI providers with their own tools (a CLI) as `reviewer`; the
-# bot itself (root) holds the tokens.
+# bot itself (root) holds the tokens. The runner's worktrees point into the bot's clone (root's), so
+# git owned by another user must be fine for the runner, in its own config only: root keeps git's
+# ownership check and never takes a repository from a tree the runner owns.
 RUN useradd --create-home --uid 1500 --user-group runner \
   && useradd --create-home --uid 1501 --user-group reviewer \
-  && git config --system --add safe.directory '*'
+  && git config --file /home/runner/.gitconfig --add safe.directory '*' \
+  && chown runner:runner /home/runner/.gitconfig
 
 WORKDIR /opt/reviewbot
 COPY --from=build /src/package.json ./package.json

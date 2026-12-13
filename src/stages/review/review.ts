@@ -4,9 +4,9 @@ import { stageProviderIds, type AiProvider, type ReviewStage } from "../../confi
 import { DEFAULT_TOOL_BATCH_MEMORY_MB, type AiProviderModule, type ToolReviewer } from "../../ai/provider.js";
 import { providerCooldowns } from "../../core/provider-cooldowns.js";
 import { providerModule } from "../../ai/registry.js";
-import { apiReviewBatch } from "./api-review.js";
-import { readTreeFile, treeEntryExists } from "./tree-file.js";
+import { apiReviewBatch, guidance } from "./api-review.js";
 import { paths } from "../../env.js";
+import { readCommitFile, repoDir } from "../../core/git.js";
 import { pathHash } from "../../core/retry.js";
 import { MIN_SAMPLES, PeakSampler, memoryKey, reviewMemory } from "../../core/review-memory.js";
 import { reviewSlots } from "../../core/review-slots.js";
@@ -21,7 +21,9 @@ import {
   parseNumstat,
   planBatches,
   skipMatchers,
+  unknownBinaries,
   withLockfileFindings,
+  withUnknownBinaries,
   type Batch,
   type BatchResult,
 } from "./plan.js";
@@ -40,32 +42,42 @@ import { gradeVerdict, redactVerdict } from "./verdict.js";
 export class ReviewUnavailable extends Error {}
 
 type PreparedBatch = Batch & { patch: string; lines: number };
-type PreparedChange = { dir: string; batches: PreparedBatch[]; skipped: string[]; files: number };
+/** `unknownBinary`: changed files git treats as binary that nothing reads (unknownBinaries). */
+type PreparedChange = { dir: string; batches: PreparedBatch[]; skipped: string[]; unknownBinary: string[]; files: number };
 
+/**
+ * The change is read from the bot's own clone (root's), by the two commit ids, never through the
+ * pull request's tree: that tree is the runner's, and its code can replace the tree's `.git` (another
+ * HEAD, a diff command in its config) to run code as the bot or to show the review another change.
+ * The clone's config and attributes are the bot's; no external diff or textconv ever runs.
+ */
 async function prepareChange(ctx: StageContext, stage: ReviewStage): Promise<PreparedChange> {
   const dir = path.join(paths(ctx.env).reviews, `${ctx.job.number}-${ctx.job.sha.slice(0, 12)}-${stage.id}`);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true, mode: 0o755 });
-  // HEAD is the test merge; against the base commit it was merged onto, this is exactly what lands.
-  const range = `${ctx.job.baseSha}..HEAD`;
+  const clone = repoDir(ctx.env, ctx.job.repo);
+  // The test merge against the base commit it was merged onto: exactly what lands.
+  const range = [ctx.job.baseSha, ctx.job.mergeSha];
+  const shown = `${ctx.job.baseSha.slice(0, 12)}..${ctx.job.mergeSha.slice(0, 12)}`;
+  const git = (args: string[]) => runOk("git", ["-c", "core.fsmonitor=false", ...args], { cwd: clone });
+  const diff = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames"];
   const out = (name: string) => path.join(dir, name);
   const skip = skipMatchers(stage.skip);
   try {
     // git writes the files itself: a large diff is never cut by an output buffer.
-    await runOk("git", ["diff", "--no-renames", "--name-status", `--output=${out("files.txt")}`, range], { cwd: ctx.tree });
+    await git([...diff, "--name-status", `--output=${out("files.txt")}`, ...range]);
     // -z: raw paths; without it git quotes unusual names and they match nothing below.
-    await runOk("git", ["diff", "--no-renames", "--numstat", "-z", `--output=${out("numstat.txt")}`, range], { cwd: ctx.tree });
+    await git([...diff, "--numstat", "-z", `--output=${out("numstat.txt")}`, ...range]);
     const changed = parseNumstat(readFileSync(out("numstat.txt"), "utf8"));
-    if (!changed.length) throw new ReviewUnavailable(`git diff ${range} is empty`);
+    if (!changed.length) throw new ReviewUnavailable(`git diff ${shown} is empty`);
     const batches: PreparedBatch[] = [];
     for (const batch of planBatches(changed, skip, stage.batchLines)) {
       const patch = out(`batch-${batch.index}.patch`);
       // Literal pathspecs: a file name is never read as a glob.
-      const scope = ["--literal-pathspecs", "diff", "--no-renames"];
-      await runOk("git", [...scope, `--output=${patch}`, range, "--", ...batch.files], { cwd: ctx.tree });
+      await git(["--literal-pathspecs", ...diff, `--output=${patch}`, ...range, "--", ...batch.files]);
       // Every planned file must be in its batch's diff: a file that fell out would never be reviewed.
       const listed = out(`batch-${batch.index}.files`);
-      await runOk("git", [...scope, "--name-only", "-z", `--output=${listed}`, range, "--", ...batch.files], { cwd: ctx.tree });
+      await git(["--literal-pathspecs", ...diff, "--name-only", "-z", `--output=${listed}`, ...range, "--", ...batch.files]);
       const found = new Set(readFileSync(listed, "utf8").split("\0").filter(Boolean));
       const missing = batch.files.filter((f) => !found.has(f));
       if (missing.length) throw new ReviewUnavailable(`batch ${batch.index} is missing ${missing.length} changed file(s): ${missing.slice(0, 3).join(", ")}`);
@@ -74,11 +86,23 @@ async function prepareChange(ctx: StageContext, stage: ReviewStage): Promise<Pre
       batches.push({ ...batch, patch, lines });
     }
     const skipped = changed.filter((f) => !isReviewed(f, skip)).map((f) => f.path);
-    return { dir, batches, skipped, files: changed.length };
+    return { dir, batches, skipped, unknownBinary: unknownBinaries(changed, skip), files: changed.length };
   } catch (error) {
     if (error instanceof ReviewUnavailable) throw error;
     throw new ReviewUnavailable(`could not read the change: ${(error as Error).message.slice(0, 300)}`);
   }
+}
+
+const LOCKFILE_LIMIT = 64 * 1024 * 1024;
+
+/** The lockfile check on package-lock.json as the test merge commit has it. */
+async function lockfileIssues(ctx: StageContext): Promise<string[]> {
+  const file = await readCommitFile(repoDir(ctx.env, ctx.job.repo), ctx.job.mergeSha, "package-lock.json", LOCKFILE_LIMIT).catch((error: Error) => ({ kind: "error" as const, message: error.message }));
+  if (file.kind === "file") return lockfileRegistryIssues(file.text);
+  if (file.kind === "missing") return lockfileRegistryIssues(null);
+  if (file.kind === "other") return ["package-lock.json is not a regular file of the repository"];
+  if (file.kind === "too-large") return [`package-lock.json is larger than ${LOCKFILE_LIMIT / 1024 / 1024} MB`];
+  return [`package-lock.json could not be read: ${file.message.slice(0, 200)}`];
 }
 
 /** A provider a review stage can try, with what it needs to review. */
@@ -153,6 +177,8 @@ export async function runReviewStage(ctx: StageContext, stage: ReviewStage): Pro
       if (estimate) ctx.log(`${provider.name}: about ${estimate.mb} MB per batch (${estimate.learned ? `learned from ${estimate.measured} measured batches` : `the provider's estimate${estimate.measured ? `, ${estimate.measured} of ${MIN_SAMPLES} batches measured` : ""}`})\n`);
       candidates.push({ provider, module, key, model, tools, memKey, memoryMb: estimate?.mb ?? 0 });
     }
+    // An API model cannot open the repository's guidance files itself: read once, from the commit.
+    const notes = candidates.some((c) => !c.tools) ? await guidance(repoDir(ctx.env, ctx.job.repo), ctx.job.mergeSha) : "";
     if (stage.model && candidates.length > 1) ctx.log(`the stage's model ${stage.model} is not used: each provider of the review order reviews with its own model (name one provider in the stage to use it)\n`);
     const names = candidates.map((c) => c.provider.name).join(" → ");
     const part = first.length ? `, first the ${first.length} that failed last time` : "";
@@ -194,18 +220,21 @@ export async function runReviewStage(ctx: StageContext, stage: ReviewStage): Pro
         release();
         return "cooling";
       }
-      const sampler = c.tools ? new PeakSampler() : null;
-      // Listed as being reviewed only while it holds a slot.
-      progress.reviewing = [...progress.reviewing, batch.index].sort((a, b) => a - b);
-      ctx.detail({ review: progress });
-      await ctx.progress(reviewingText());
+      let sampler: PeakSampler | null = null;
+      // From here on the slot is always given back, even when reporting the progress throws.
       try {
+        sampler = c.tools ? new PeakSampler() : null;
+        // Listed as being reviewed only while it holds a slot.
+        progress.reviewing = [...progress.reviewing, batch.index].sort((a, b) => a - b);
+        ctx.detail({ review: progress });
+        await ctx.progress(reviewingText());
         const waited = Math.round((Date.now() - waitedFrom) / 1000);
         if (waited >= 5) log(`batch ${batch.index}: waited ${waited}s for a free batch slot\n`);
-        const batchCtx: StageContext = { ...ctx, log };
+        // Whatever a provider logs (the model's own text included) is redacted: a prompt injection can ask for secrets.
+        const batchCtx: StageContext = { ...ctx, log: (text: string) => log(ctx.redact(text)) };
         const result = c.tools
           ? await c.tools.reviewBatch({ ctx: batchCtx, stage, provider: c.provider, key: c.key, model: c.model, changeDir: change.dir, batches: change.batches.length, batch, watchProcess: (pid) => sampler?.watch(pid) })
-          : await apiReviewBatch(batchCtx, { provider: c.provider, key: c.key, model: c.model, instructions: stage.instructions, timeoutMinutes: stage.timeoutMinutes, batch, batches: change.batches.length, canHandOver });
+          : await apiReviewBatch(batchCtx, { provider: c.provider, key: c.key, model: c.model, instructions: stage.instructions, guidance: notes, timeoutMinutes: stage.timeoutMinutes, batch, batches: change.batches.length, canHandOver });
         // Marked before the slot is free: a batch waiting for the slot must already see the cooldown.
         if (result.unavailable && !ctx.signal.aborted) {
           const cooldown = providerCooldowns.mark(c.provider.id, result.unavailable.reason, result.unavailable.retryAfterMs);
@@ -214,9 +243,9 @@ export async function runReviewStage(ctx: StageContext, stage: ReviewStage): Pro
         return result;
       } finally {
         release();
+        const peak = sampler?.stop() ?? null;
         progress.reviewing = progress.reviewing.filter((i) => i !== batch.index);
         ctx.detail({ review: progress });
-        const peak = sampler?.stop() ?? null;
         // A cancelled batch was cut short: its peak says nothing about a whole one.
         if (peak !== null && !ctx.signal.aborted) {
           reviewMemory.record(c.memKey, peak);
@@ -253,7 +282,7 @@ export async function runReviewStage(ctx: StageContext, stage: ReviewStage): Pro
           last = { ...result, provider: c.provider.id, ...(handedOver.length ? { handedOver: [...handedOver] } : {}) };
           // Done: a review that read every line and gave a verdict, or requested changes (which never hand over).
           if ((result.fullyRead && result.review.verdict !== "not_reviewed") || result.review.verdict === "request_changes" || ctx.signal.aborted) break;
-          const reason = result.unavailable?.reason ?? (result.review.summary.split("\n")[0] || "not reviewed").slice(0, 300);
+          const reason = ctx.redact(result.unavailable?.reason ?? (result.review.summary.split("\n")[0] || "not reviewed").slice(0, 300));
           handedOver.push({ provider: c.provider.id, reason });
           if (!isLast) log(`batch ${batch.index}: ${c.provider.name} could not review it; handing it to ${candidates[i + 1].provider.name}\n`);
         }
@@ -305,14 +334,12 @@ export async function runReviewStage(ctx: StageContext, stage: ReviewStage): Pro
             results.find((r) => r.batch.index === b.index) ?? { batch: b, fullyRead: false, review: { verdict: "not_reviewed" as const, blockingIssues: 0, summary: `Batch ${b.index}: not reviewed.`, comments: [] } }
         );
     let review = combineBatchResults(all, partial ? [] : change.skipped);
+    // Binary files nothing read keep the whole review from passing (not for the batches retried first).
+    if (!partial) review = withUnknownBinaries(review, change.unknownBinary);
     // The lockfile check belongs to the whole review, not to the batches retried first.
     if (!partial && stage.lockfileCheck && change.skipped.includes("package-lock.json")) {
-      // Read like any file of the untrusted tree (no links, bounded); one that cannot be read that way fails closed.
-      const lockText = readTreeFile(ctx.tree, "package-lock.json", 64 * 1024 * 1024);
-      review = withLockfileFindings(
-        review,
-        lockText === null && treeEntryExists(ctx.tree, "package-lock.json") ? ["package-lock.json is not a regular file of the repository"] : lockfileRegistryIssues(lockText)
-      );
+      // Read from the test merge commit, not from the tree a step can rewrite; anything but a regular file fails closed.
+      review = withLockfileFindings(review, await lockfileIssues(ctx));
     }
     review = redactVerdict(review, ctx.redact);
     ctx.log(`\nverdict: ${review.verdict}, ${review.blockingIssues} blocking, ${review.comments.length} comments\n\n${review.summary}\n`);
@@ -321,7 +348,8 @@ export async function runReviewStage(ctx: StageContext, stage: ReviewStage): Pro
     ctx.detail({ review: progress });
     if (review.verdict === "not_reviewed") {
       const unread = review.summary.split("\n").find((l) => l.startsWith("Not fully reviewed")) ?? review.summary;
-      return { state: "error", description: `Review incomplete: ${unread}`, review, batches: all };
+      const limit = all.some((r) => r.outputLimit) ? " Answers hit the output limit: raise the provider's maxOutputTokens." : "";
+      return { state: "error", description: `Review incomplete: ${unread}${limit}`, review, batches: all };
     }
     const approved = review.verdict === "approve" && review.blockingIssues === 0;
     const count = `${all.length} batch${all.length === 1 ? "" : "es"}`;

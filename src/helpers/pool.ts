@@ -58,10 +58,13 @@ export class HelperPool extends EventEmitter {
   /** When each helper last asked for work. */
   private readonly asked = new Map<string, number>();
   private readonly cached = new Map<string, Set<string>>();
+  /** The room each helper said it had when it last asked for work. */
+  private readonly free = new Map<string, number>();
   private timer: NodeJS.Timeout | null = null;
 
   constructor(
-    private readonly now: () => number = Date.now,
+    // Monotonic: a jump of the system clock must not make every job look silent (lost), nor a dead one alive.
+    private readonly now: () => number = () => performance.now(),
     private readonly waitMs = WORK_WAIT_MS
   ) {
     super();
@@ -92,6 +95,14 @@ export class HelperPool extends EventEmitter {
   polling(helperId: string): boolean {
     const at = this.asked.get(helperId);
     return at !== undefined && this.now() - at < JOB_SILENT_MS;
+  }
+
+  /**
+   * The helper said it had no room while it has none of our jobs: something else holds its slots (a
+   * stage it is still cleaning up, its owner using it). Nothing goes to it until it asks with room again.
+   */
+  full(helperId: string): boolean {
+    return this.free.get(helperId) === 0 && this.load(helperId) === 0;
   }
 
   /** Hands a stage to a helper; resolves when it ended there, was cancelled, or was lost. */
@@ -139,6 +150,7 @@ export class HelperPool extends EventEmitter {
   work(helperId: string, request: WorkRequest, gone?: AbortSignal): Promise<WorkResponse> {
     this.asked.set(helperId, this.now());
     this.cached.set(helperId, new Set(request.cached));
+    this.free.set(helperId, request.free);
     this.polls.get(helperId)?.answer();
     const take = (): WorkResponse => {
       const jobs: Assignment[] = [];
@@ -236,7 +248,8 @@ export class HelperPool extends EventEmitter {
   /** Keeps a job alive while a long download of its files runs. */
   touch(helperId: string, jobId: string): void {
     const job = this.jobs.get(jobId);
-    if (job && job.helperId === helperId) job.lastSeen = this.now();
+    // A cancelled job is not kept alive by its download: it ends when the helper stops answering for it.
+    if (job && job.helperId === helperId && !job.cancel) job.lastSeen = this.now();
   }
 
   /** Jobs whose helper went silent end as lost; a cancelled one that never confirms ends as cancelled. */

@@ -2,6 +2,7 @@ import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { AiProvider } from "../config/schema.js";
+import { apiFetch } from "./http.js";
 import type { AiProviderModule, ApiRequest, Completion, Fetch } from "./provider.js";
 
 /**
@@ -88,8 +89,8 @@ export function providerKinds() {
   }));
 }
 
-/** One request to an HTTP API provider. */
-export async function complete(request: ApiRequest, fetchImpl: Fetch = globalThis.fetch as unknown as Fetch): Promise<Completion> {
+/** One request to an HTTP API provider, by default with apiFetch (no 5-minute cut of a slow answer). */
+export async function complete(request: ApiRequest, fetchImpl: Fetch = apiFetch): Promise<Completion> {
   const module = providerModule(request.provider.kind);
   if (!module?.complete) throw new Error(`${request.provider.kind} is not an installed HTTP API provider`);
   return module.complete(request, fetchImpl);

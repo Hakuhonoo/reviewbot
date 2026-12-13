@@ -193,7 +193,10 @@ function Stop-It {
 function Start-It {
   Say 'Starting ReviewBot...'
   if (-not $Config.desktop) { $ErrorActionPreference = 'Continue'; Start-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue }
-  if ((Compose 'up -d') -eq 0) { Say 'Started.' 'Green' } else { Say 'It did not start: run install-reviewbot.ps1 again.' 'Red' }
+  if ((Compose 'up -d') -eq 0) { Say 'Started.' 'Green' }
+  # With Docker Desktop it is Docker Desktop that is not running yet; installing again would not help.
+  elseif ($Config.desktop) { Say 'It did not start: start Docker Desktop, wait until it runs, then Start here again.' 'Red' }
+  else { Say 'It did not start: run install-reviewbot.ps1 again.' 'Red' }
 }
 
 function Show-State {

@@ -113,11 +113,19 @@ export function parseSettings(raw: string | null): Updates | null {
   }
 }
 
-export const requestFile = (id: string, action: UpdaterAction) => `${id} ${action}\n`;
+/**
+ * `at`: when the bot asked (ms), so an updater that starts much later drops it. It goes on a second
+ * line: an older updater reads only the first, so it still takes the request.
+ */
+export const requestFile = (id: string, action: UpdaterAction, at?: number) => `${id} ${action}\n${at !== undefined ? `${Math.round(at)}\n` : ""}`;
 
-export function parseRequest(raw: string | null): { id: string; action: UpdaterAction } | null {
-  const match = /^([a-f0-9]{1,40}) (check|update)\s*$/.exec((raw ?? "").split("\n")[0] + "\n");
-  return match ? { id: match[1], action: match[2] as UpdaterAction } : null;
+/** `at` is null for a request without a time (written by an older bot). */
+export function parseRequest(raw: string | null): { id: string; action: UpdaterAction; at: number | null } | null {
+  const lines = (raw ?? "").split("\n");
+  const match = /^([a-f0-9]{1,40}) (check|update)\s*$/.exec(lines[0] + "\n");
+  if (!match) return null;
+  const at = /^\d{1,15}$/.test((lines[1] ?? "").trim()) ? Number(lines[1].trim()) : null;
+  return { id: match[1], action: match[2] as UpdaterAction, at };
 }
 
 /** Whether `at` (UTC) is inside `HH:MM-HH:MM`; an empty window is always open. It may cross midnight. */
@@ -164,6 +172,8 @@ const serverStatusSchema = z.object({
   downloaded: z.boolean().catch(false),
   /** Bytes of the image once downloaded. */
   imageSize: z.number().int().min(0).catch(0),
+  /** The memory a running server has (MB); none when it does not run, or from an older updater. */
+  memoryMb: z.number().int().min(0).optional().catch(undefined),
   step: text(200),
   error: text(500),
 });

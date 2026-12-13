@@ -33,7 +33,10 @@ class FakeDocker {
   /** Image ids removed with removeImage. */
   removed: string[] = [];
   failRename = (_to: string) => false;
-  failStart = (_name: string) => false;
+  failStart = (_name: string, _image?: string) => false;
+  /** Docker stops the container and then the call fails anyway (a timeout, a broken connection). */
+  failStop = (_name: string) => false;
+  failRemove = (_name: string) => false;
   /** Runs inside a pull, with the progress callback the updater passed. */
   duringPull = (_progress: (p: PullProgress) => void) => undefined as void;
   private seq = 0;
@@ -110,7 +113,7 @@ class FakeDocker {
   async start(id: string) {
     const c = this.find(id)!;
     this.calls.push(`start ${c.Name.slice(1)}`);
-    if (this.failStart(c.Name.slice(1))) {
+    if (this.failStart(c.Name.slice(1), c.Image)) {
       // A restart policy brings a crashing container back again and again.
       c.State = { Running: false, Status: "restarting", ExitCode: 1 };
       c.RestartCount = 1;
@@ -122,6 +125,7 @@ class FakeDocker {
     const c = this.find(id)!;
     this.calls.push(`stop ${c.Name.slice(1)}`);
     c.State = { Running: false, Status: "exited", ExitCode: 0 };
+    if (this.failStop(c.Name.slice(1))) throw new DockerError(500, "stop timed out");
   }
   async rename(id: string, name: string) {
     if (this.failRename(name)) throw new Error(`rename to ${name} failed`);
@@ -133,6 +137,7 @@ class FakeDocker {
   async remove(id: string) {
     const c = this.find(id)!;
     this.calls.push(`remove ${c.Name.slice(1)}`);
+    if (this.failRemove(c.Name.slice(1))) throw new DockerError(500, "driver failed to remove root filesystem");
     this.containers.delete(c.Id);
   }
   async removeImage(id: string) {
@@ -151,7 +156,7 @@ function harness(settings: Partial<Updates> = {}, extra: Partial<DaemonDeps> = {
   const bot = docker.addContainer("reviewbot", `${REPO}:latest`, { Env: ["GH_TOKEN=ghp_secret"], Labels: { "com.docker.compose.service": "reviewbot", "com.docker.compose.image": "sha256:old" } });
   const self = docker.addContainer("reviewbot-updater", `${REPO}:latest`, { Cmd: ["reviewbot", "updater"], Labels: { "com.docker.compose.service": "updater" } });
   writeFileSync(path.join(stateDir, "settings.json"), settingsFile(updatesSchema.parse(settings)));
-  const clock = { now: Date.parse("2026-10-19T09:00:00Z"), busy: false, healthy: true };
+  const clock = { now: Date.parse("2026-10-19T09:00:00Z"), busy: false as boolean | null, healthy: true };
   const deps: DaemonDeps = {
     docker: docker as unknown as Docker,
     stateDir,
@@ -172,7 +177,7 @@ function harness(settings: Partial<Updates> = {}, extra: Partial<DaemonDeps> = {
   const daemon = new UpdaterDaemon(deps);
   const status = () => parseStatus(readFileSync(path.join(stateDir, "status.json"), "utf8"))!;
   const log = () => parseLog(readFileSync(path.join(stateDir, "log.jsonl"), "utf8")).map((e) => e.text);
-  const request = (id: string, action: "check" | "update") => writeFileSync(path.join(stateDir, "request"), requestFile(id, action));
+  const request = (id: string, action: "check" | "update", at?: number) => writeFileSync(path.join(stateDir, "request"), requestFile(id, action, at));
   const minutes = (m: number) => (clock.now += m * 60_000);
   return { docker, daemon, deps, clock, status, log, request, minutes, stateDir, bot };
 }
@@ -218,6 +223,27 @@ describe("updater daemon", () => {
     await h.daemon.tick();
     expect(h.docker.byName("reviewbot")!.Image).toBe("sha256:new");
     expect(h.log()).toContain("waited 30 min; interrupting the running check (it runs again after the restart)");
+  });
+
+  it("a bot that misses one probe still counts as busy; three in a row count as idle", async () => {
+    const h = harness();
+    h.clock.busy = true;
+    await h.daemon.start();
+    await h.daemon.tick();
+    h.clock.busy = null;
+    await h.daemon.tick();
+    await h.daemon.tick();
+    expect(h.status().state).toBe("waiting-idle");
+    // It answers again: the count starts over.
+    h.clock.busy = true;
+    await h.daemon.tick();
+    h.clock.busy = null;
+    await h.daemon.tick();
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot")!.Image).toBe("sha256:old");
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot")!.Image).toBe("sha256:new");
+    expect(h.log()).toContain("ReviewBot did not answer 3 times in a row: it counts as idle");
   });
 
   it("with automatic updates off it only shows the new image, until Update now", async () => {
@@ -279,7 +305,7 @@ describe("updater daemon", () => {
 
   it("rolls back when the new container does not come up, and tries that image again only on request", async () => {
     const h = harness();
-    h.docker.failStart = (name) => name === "reviewbot";
+    h.docker.failStart = (name, image) => name === "reviewbot" && image === "sha256:new";
     h.clock.healthy = false;
     await h.daemon.start();
     await h.daemon.tick();
@@ -302,6 +328,205 @@ describe("updater daemon", () => {
     await h.daemon.tick();
     expect(h.docker.byName("reviewbot")!.Image).toBe("sha256:new");
     expect(h.status().state).toBe("idle");
+  });
+
+  it("an update whose stop fails starts the bot again and says whether it runs", async () => {
+    const h = harness();
+    h.docker.failStop = (name) => name === "reviewbot";
+    await h.daemon.start();
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot")!).toMatchObject({ Id: h.bot, State: { Running: true } });
+    expect(h.status()).toMatchObject({ state: "error" });
+    expect(h.status().lastError).toMatch(/previous container runs again: stop timed out/);
+  });
+
+  it("an update that worked is not a failure when the old container cannot be removed", async () => {
+    const h = harness();
+    h.docker.failRemove = (name) => name === "reviewbot-previous";
+    await h.daemon.start();
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot")!.Image).toBe("sha256:new");
+    expect(h.status()).toMatchObject({ state: "idle", lastError: "" });
+    expect(h.log()).toContain("updated to 1.1.0");
+    expect(h.log().some((t) => /reviewbot-previous could not be removed/.test(t))).toBe(true);
+    expect(JSON.parse(readFileSync(path.join(h.stateDir, "remove.json"), "utf8"))).toEqual(["sha256:old"]);
+  });
+
+  it("finishes a switch the updater died in: the bot was stopped and renamed, no new one yet", async () => {
+    const h = harness({ enabled: false });
+    await h.docker.stop(h.bot);
+    await h.docker.rename(h.bot, "reviewbot-previous");
+    writeFileSync(path.join(h.stateDir, "switching.json"), "{}\n");
+    await h.daemon.start();
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot")!).toMatchObject({ Id: h.bot, State: { Running: true } });
+    expect(h.docker.byName("reviewbot-previous")).toBeUndefined();
+    expect(h.status().current.id).toBe("sha256:old");
+    expect(h.log()).toContain("a switch was cut short (the updater stopped): the previous reviewbot runs again");
+    expect(existsSync(path.join(h.stateDir, "switching.json"))).toBe(false);
+  });
+
+  it("finishes a switch the updater died in: the new one was made but not started (no marker either)", async () => {
+    const h = harness({ enabled: false });
+    h.docker.addImage("sha256:new", "1.1.0", `${REPO}:1.1.0`);
+    await h.docker.stop(h.bot);
+    await h.docker.rename(h.bot, "reviewbot-previous");
+    await h.docker.create("reviewbot", { Image: `${REPO}:1.1.0`, HostConfig: {}, NetworkingConfig: { EndpointsConfig: {} } });
+    await h.daemon.start();
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot")!).toMatchObject({ Id: h.bot, Image: "sha256:old", State: { Running: true } });
+    expect([...h.docker.containers.values()].map((c) => c.Name).sort()).toEqual(["/reviewbot", "/reviewbot-updater"]);
+  });
+
+  it("starts the bot again when the updater died after stopping it", async () => {
+    const h = harness({ enabled: false });
+    await h.docker.stop(h.bot);
+    writeFileSync(path.join(h.stateDir, "switching.json"), "{}\n");
+    await h.daemon.start();
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot")!).toMatchObject({ Id: h.bot, State: { Running: true } });
+    expect(existsSync(path.join(h.stateDir, "switching.json"))).toBe(false);
+  });
+
+  it("leaves a bot stopped by hand alone, and removes a -previous left over by a switch that worked", async () => {
+    const h = harness({ enabled: false });
+    await h.docker.stop(h.bot);
+    await h.daemon.start();
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot")!.State!.Running).toBe(false);
+
+    await h.docker.start(h.bot);
+    const left = h.docker.addContainer("reviewbot-previous", `${REPO}:latest`);
+    await h.docker.stop(left);
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot-previous")).toBeUndefined();
+    expect(h.docker.byName("reviewbot")!).toMatchObject({ Id: h.bot, State: { Running: true } });
+  });
+
+  it("a switch cut short after the new version answered keeps the new version", async () => {
+    const h = harness({ enabled: false });
+    h.docker.addImage("sha256:new", "1.1.0", `${REPO}:1.1.0`);
+    await h.docker.stop(h.bot);
+    await h.docker.rename(h.bot, "reviewbot-previous");
+    const id = await h.docker.create("reviewbot", { Image: `${REPO}:1.1.0`, HostConfig: {}, NetworkingConfig: { EndpointsConfig: {} } });
+    await h.docker.start(id);
+    writeFileSync(path.join(h.stateDir, "switching.json"), "{}\n");
+    await h.daemon.start();
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot")!.Image).toBe("sha256:new");
+    expect(h.docker.byName("reviewbot-previous")).toBeUndefined();
+    expect(JSON.parse(readFileSync(path.join(h.stateDir, "remove.json"), "utf8"))).toEqual(["sha256:old"]);
+  });
+
+  it("a switch cut short before the new version answered keeps -previous while it starts, then rolls back", async () => {
+    const h = harness({ enabled: false });
+    h.docker.addImage("sha256:new", "1.1.0", `${REPO}:1.1.0`);
+    await h.docker.stop(h.bot);
+    await h.docker.rename(h.bot, "reviewbot-previous");
+    const id = await h.docker.create("reviewbot", { Image: `${REPO}:1.1.0`, HostConfig: {}, NetworkingConfig: { EndpointsConfig: {} } });
+    await h.docker.start(id);
+    writeFileSync(path.join(h.stateDir, "switching.json"), "{}\n");
+    h.clock.healthy = false;
+    await h.daemon.start();
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot-previous")!).toMatchObject({ Id: h.bot, State: { Running: false } });
+    expect(h.docker.byName("reviewbot")!.Id).toBe(id);
+    expect(existsSync(path.join(h.stateDir, "switching.json"))).toBe(true);
+
+    h.clock.now += 9_000;
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot-previous")!.Id).toBe(h.bot);
+
+    h.clock.now += 1_000;
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot-previous")).toBeUndefined();
+    expect(h.docker.byName("reviewbot")!).toMatchObject({ Id: h.bot, Image: "sha256:old", State: { Running: true } });
+    expect(h.docker.containers.has(id)).toBe(false);
+    expect(h.log()).toContain("a switch was cut short (the updater stopped): the previous reviewbot runs again");
+    expect(existsSync(path.join(h.stateDir, "switching.json"))).toBe(false);
+  });
+
+  it("a new version that answers while the updater waits for it keeps the new version", async () => {
+    const h = harness({ enabled: false });
+    h.docker.addImage("sha256:new", "1.1.0", `${REPO}:1.1.0`);
+    await h.docker.stop(h.bot);
+    await h.docker.rename(h.bot, "reviewbot-previous");
+    const id = await h.docker.create("reviewbot", { Image: `${REPO}:1.1.0`, HostConfig: {}, NetworkingConfig: { EndpointsConfig: {} } });
+    await h.docker.start(id);
+    h.clock.healthy = false;
+    await h.daemon.start();
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot-previous")!.Id).toBe(h.bot);
+    h.clock.healthy = true;
+    h.clock.now += 5_000;
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot-previous")).toBeUndefined();
+    expect(h.docker.byName("reviewbot")!).toMatchObject({ Id: id, Image: "sha256:new", State: { Running: true } });
+  });
+
+  it("never removes a -previous that runs beside a bot that does not answer: it rolls back instead, and logs a failure once", async () => {
+    const h = harness({ enabled: false });
+    h.docker.addImage("sha256:new", "1.1.0", `${REPO}:1.1.0`);
+    await h.docker.rename(h.bot, "reviewbot-previous");
+    const id = await h.docker.create("reviewbot", { Image: `${REPO}:1.1.0`, HostConfig: {}, NetworkingConfig: { EndpointsConfig: {} } });
+    await h.docker.start(id);
+    h.clock.healthy = false;
+    h.docker.failRename = (to) => to === "reviewbot";
+    await h.daemon.start();
+    await h.daemon.tick();
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot-previous")!).toMatchObject({ Id: h.bot, State: { Running: true } });
+    expect(h.log().filter((t) => t.startsWith("could not finish an interrupted switch"))).toHaveLength(1);
+    h.docker.failRename = () => false;
+    h.minutes(1);
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot")!).toMatchObject({ Id: h.bot, State: { Running: true } });
+  });
+
+  it("a finished switch leaves no marker", async () => {
+    const h = harness();
+    await h.daemon.start();
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot")!.Image).toBe("sha256:new");
+    expect(existsSync(path.join(h.stateDir, "switching.json"))).toBe(false);
+  });
+
+  it("a failed image stays failed across a restart of the updater", async () => {
+    const h = harness();
+    h.clock.healthy = false;
+    await h.daemon.start();
+    await h.daemon.tick();
+    expect(h.status().state).toBe("error");
+    h.clock.healthy = true;
+    h.docker.calls = [];
+    const restarted = new UpdaterDaemon(h.deps);
+    await restarted.start();
+    h.minutes(60);
+    await restarted.tick();
+    expect(h.docker.calls.some((c) => c.startsWith("create") || c.startsWith("stop"))).toBe(false);
+    expect(h.status()).toMatchObject({ state: "error", latest: { id: "sha256:new" } });
+
+    // A newer image clears it, in the file too.
+    h.docker.remote.set(`${REPO}:latest`, { Id: "sha256:newer", Config: imageConfig("1.2.0") });
+    h.minutes(5);
+    await restarted.tick();
+    expect(h.docker.byName("reviewbot")!.Image).toBe("sha256:newer");
+    expect(existsSync(path.join(h.stateDir, "failed.json"))).toBe(false);
+  });
+
+  it("drops an Update now that waited too long for the updater, and takes a recent one", async () => {
+    const h = harness({ enabled: false });
+    h.request("f6", "update", h.clock.now - 7 * 24 * 60 * 60_000);
+    await h.daemon.start();
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot")!.Image).toBe("sha256:old");
+    expect(h.status().handled).toBe("f6");
+    expect(h.log().some((t) => /^dropped the update request from .*waited too long/.test(t))).toBe(true);
+    expect(existsSync(path.join(h.stateDir, "request"))).toBe(false);
+
+    h.request("f7", "update", h.clock.now - 60_000);
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot")!.Image).toBe("sha256:new");
   });
 
   it("after a failed image, a newer one is tried automatically", async () => {
@@ -353,6 +578,28 @@ describe("updater daemon", () => {
     expect(h.docker.removed).toEqual(["sha256:old"]);
     expect(JSON.parse(readFileSync(path.join(h.stateDir, "remove.json"), "utf8"))).toEqual([]);
     expect(h.log()).toContain("removed the old image old");
+  });
+
+  it("removes an image that was pulled but never run once a newer one replaced it, and keeps the list", async () => {
+    const h = harness({ enabled: false, intervalMinutes: 5 });
+    await h.daemon.start();
+    await h.daemon.tick();
+    h.docker.remote.set(`${REPO}:latest`, { Id: "sha256:newer", Config: imageConfig("1.2.0") });
+    h.minutes(5);
+    await h.daemon.tick();
+    // The list waits a minute between tries; "new" was never run, so nothing holds it.
+    h.minutes(1);
+    await h.daemon.tick();
+    expect(h.docker.removed).toEqual(["sha256:new"]);
+
+    h.request("a7", "update");
+    await h.daemon.tick();
+    expect(h.docker.byName("reviewbot")!.Image).toBe("sha256:newer");
+    h.docker.remote.set(`${REPO}:latest`, { Id: "sha256:newest", Config: imageConfig("1.3.0") });
+    h.request("a8", "check");
+    await h.daemon.tick();
+    // Both stay listed: the old image (the updater still runs it) and none is lost to the newer entry.
+    expect(JSON.parse(readFileSync(path.join(h.stateDir, "remove.json"), "utf8"))).toEqual(["sha256:old"]);
   });
 
   it("an image Docker already forgot counts as removed", async () => {
@@ -590,6 +837,44 @@ describe("docker helpers", () => {
     const options = { imageInfo: async () => null, healthy: async () => true, timeoutMs: 1000, stopSeconds: 1, sleep: async () => undefined, now: Date.now };
     await expect(recreate(docker as unknown as Docker, "reviewbot", "img:latest", options)).rejects.toThrow(/rename to reviewbot-previous failed/);
     expect(docker.find(id)!).toMatchObject({ Name: "/reviewbot", State: { Running: true } });
+  });
+
+  it("recreate starts the old container again when its stop fails after Docker stopped it", async () => {
+    const docker = new FakeDocker();
+    docker.addImage("sha256:old", "1.0.0", "img:latest");
+    const id = docker.addContainer("reviewbot", "img:latest");
+    docker.failStop = (name) => name === "reviewbot";
+    const options = { imageInfo: async () => null, healthy: async () => true, timeoutMs: 1000, stopSeconds: 1, sleep: async () => undefined, now: Date.now };
+    await expect(recreate(docker as unknown as Docker, "reviewbot", "img:latest", options)).rejects.toThrow(/stop timed out/);
+    expect(docker.find(id)!).toMatchObject({ Name: "/reviewbot", State: { Running: true } });
+  });
+
+  it("recreate rolls back even when telling the step fails (a full disk)", async () => {
+    const docker = new FakeDocker();
+    docker.addImage("sha256:old", "1.0.0", "img:latest");
+    docker.addImage("sha256:new", "2.0.0", "img:2");
+    const id = docker.addContainer("reviewbot", "img:latest");
+    docker.failStart = (_name, image) => image === "sha256:new";
+    const progress = (step: string) => {
+      if (/did not come up/.test(step)) throw new Error("ENOSPC: no space left on device");
+    };
+    const options = { imageInfo: async () => null, healthy: async () => false, timeoutMs: 1000, stopSeconds: 1, sleep: async () => undefined, now: Date.now, progress };
+    await expect(recreate(docker as unknown as Docker, "reviewbot", "img:2", options)).rejects.toThrow(/the new container stopped/);
+    expect(docker.find(id)!).toMatchObject({ Name: "/reviewbot", State: { Running: true } });
+    expect(docker.containers.size).toBe(1);
+  });
+
+  it("recreate succeeds when only removing the old container fails, and says so", async () => {
+    const docker = new FakeDocker();
+    docker.addImage("sha256:old", "1.0.0", "img:latest");
+    docker.addImage("sha256:new", "2.0.0", "img:2");
+    docker.addContainer("reviewbot", "img:latest");
+    docker.failRemove = (name) => name === "reviewbot-previous";
+    const warnings: string[] = [];
+    const options = { imageInfo: async () => null, healthy: async () => true, timeoutMs: 1000, stopSeconds: 1, sleep: async () => undefined, now: Date.now, warn: (t: string) => warnings.push(t) };
+    await recreate(docker as unknown as Docker, "reviewbot", "img:2", options);
+    expect(docker.find("reviewbot")!).toMatchObject({ Image: "sha256:new", State: { Running: true } });
+    expect(warnings).toEqual(["the new version runs, but the previous container reviewbot-previous could not be removed: driver failed to remove root filesystem"]);
   });
 
   it("recreate refuses a missing container", async () => {

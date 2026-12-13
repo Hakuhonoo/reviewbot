@@ -18,6 +18,28 @@ describe("severities of review findings", () => {
     expect(answer({ verdict: "approve", blocking_issues: 9, summary: "", comments: [] }).blockingIssues).toBe(0);
   });
 
+  it("a finding in a slightly wrong shape is never dropped: a critical one with a string line still blocks", () => {
+    const review = answer({
+      verdict: "request_changes",
+      summary: "",
+      comments: [{ path: "a.ts", line: "42", severity: "critical", body: "SQL injection" }, { path: "b.ts", line: 3, severity: "notice", body: "typo" }],
+    });
+    expect(review.comments).toEqual([
+      { path: "a.ts", line: 42, severity: "critical", body: "SQL injection" },
+      { path: "b.ts", line: 3, severity: "notice", body: "typo" },
+    ]);
+    expect(gradeVerdict(review, "medium")).toMatchObject({ verdict: "request_changes", blockingIssues: 1 });
+    // A line that is no number at all is line 1; a comment without a path or a text, or not an object, is critical.
+    const odd = answer({ verdict: "approve", summary: "", comments: [{ path: "c.ts", line: null, severity: "low", body: "x" }, { line: 2, severity: "notice", body: "no path" }, { path: "d.ts", severity: "notice" }, "a bare string"] });
+    expect(odd.comments.map((c) => [c.path, c.line, c.severity])).toEqual([
+      ["c.ts", 1, "low"],
+      ["(unknown)", 2, "critical"],
+      ["d.ts", 1, "critical"],
+      ["(unknown)", 1, "critical"],
+    ]);
+    expect(gradeVerdict(odd, "medium")).toMatchObject({ verdict: "request_changes", blockingIssues: 3 });
+  });
+
   it("the providers are given the names, most serious first", () => {
     expect(REVIEW_SCHEMA.properties.comments.items.properties.severity).toEqual({ type: "string", enum: ["critical", "high", "medium", "low", "notice"] });
   });

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync, createReadStream } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,11 +11,11 @@ import { LocalEnds } from "../src/core/stage-slots.js";
 import { stageKey, StageStats } from "../src/core/stage-stats.js";
 import { loadEnv } from "../src/env.js";
 import { repoCacheDir } from "../src/core/repo-cache.js";
-import { depsKey, packCompression, packTar, packTree, type Compression } from "../src/helpers/bundle.js";
+import { depsKey, lockfilesIn, packCompression, readLockfile, packTar, packTree, type Compression } from "../src/helpers/bundle.js";
 import { choosePlace, DEFAULT_SPEED } from "../src/helpers/placement.js";
 import { HelperPool, type RemoteOutcome } from "../src/helpers/pool.js";
 import { assignmentSchema, JOB_SILENT_MS, WORK_WAIT_MS, type Assignment } from "../src/helpers/protocol.js";
-import { HelperRemote, mayRunRemotely, type RemoteCandidate, type RemoteRunner, type RemoteStageInput } from "../src/helpers/remote.js";
+import { clearHelperBundles, depsScope, HelperRemote, mayRunRemotely, type RemoteCandidate, type RemoteRunner, type RemoteStageInput } from "../src/helpers/remote.js";
 import { HelperStore } from "../src/helpers/store.js";
 import { HelperWorker, untar } from "../src/helpers/worker.js";
 import type { StageContext, StageOutcome } from "../src/stages/types.js";
@@ -143,6 +144,45 @@ describe("the node_modules set's key", () => {
     writeFileSync(path.join(tree, "web", "package-lock.json"), "web v2");
     expect(depsKey(tree, "acme/app#5")).not.toBe(first);
   });
+
+  it("is scoped by the test merge's tree (read in the bot's clone): a merge made again for the same code (a rerun) keeps its key, other code does not", () => {
+    const tree = mkdtempSync(path.join(os.tmpdir(), "reviewbot-scope-"));
+    const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: tree, encoding: "utf8" }).trim();
+    git("init", "-q");
+    writeFileSync(path.join(tree, "a.txt"), "1");
+    git("add", "a.txt");
+    git("commit", "-q", "-m", "one");
+    const treeId = git("rev-parse", "HEAD^{tree}");
+    const first = execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", treeId, "-m", "merge"], { cwd: tree, encoding: "utf8", env: { ...process.env, GIT_COMMITTER_DATE: "1700000000 +0000", GIT_AUTHOR_DATE: "1700000000 +0000" } }).trim();
+    const again = execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", treeId, "-m", "merge"], { cwd: tree, encoding: "utf8", env: { ...process.env, GIT_COMMITTER_DATE: "1700000100 +0000", GIT_AUTHOR_DATE: "1700000100 +0000" } }).trim();
+    expect(again).not.toBe(first);
+    expect(depsScope(tree, "acme/app", 5, again, 0)).toBe(depsScope(tree, "acme/app", 5, first, 0));
+    expect(depsScope(tree, "acme/app", 5, first, 0)).toBe(`acme/app#5@tree:${treeId}/0`);
+    expect(depsScope(tree, "acme/app", 5, first, 1)).not.toBe(depsScope(tree, "acme/app", 5, first, 0));
+    expect(depsScope(tree, "acme/app", 6, first, 0)).not.toBe(depsScope(tree, "acme/app", 5, first, 0));
+    // Without the clone (on the way out to a helper) only what was read before counts.
+    expect(depsScope(null, "acme/app", 5, first, 0)).toBe(`acme/app#5@tree:${treeId}/0`);
+    expect(depsScope(null, "acme/app", 5, "e".repeat(40), 0)).toBe(`acme/app#5@${"e".repeat(40)}/0`);
+    // Not readable: the commit scopes it, as before.
+    expect(depsScope(tree, "acme/app", 5, "f".repeat(40), 0)).toBe(`acme/app#5@${"f".repeat(40)}/0`);
+  });
+
+  it("stops walking a workspace past the limit (the stage then runs here)", () => {
+    const tree = mkdtempSync(path.join(os.tmpdir(), "reviewbot-key-"));
+    for (let i = 0; i < 20; i++) writeFileSync(path.join(tree, `f${i}.txt`), "x");
+    expect(lockfilesIn(tree)).toEqual([]);
+    expect(() => lockfilesIn(tree, "", { n: 0 }, 10)).toThrow(/more than 10 files/);
+  });
+
+  it.skipIf(process.platform === "win32")("a lockfile swapped after the walk for a named pipe or a link is refused, never waited on or followed", () => {
+    const tree = mkdtempSync(path.join(os.tmpdir(), "reviewbot-key-"));
+    writeFileSync(path.join(tree, "real.json"), "{}");
+    expect(readLockfile(path.join(tree, "real.json")).toString()).toBe("{}");
+    execFileSync("mkfifo", [path.join(tree, "package-lock.json")]);
+    expect(() => readLockfile(path.join(tree, "package-lock.json"))).toThrow(/not a file/);
+    symlinkSync(path.join(tree, "real.json"), path.join(tree, "yarn.lock"));
+    expect(() => readLockfile(path.join(tree, "yarn.lock"))).toThrow();
+  });
 });
 
 describe("the helper pool", () => {
@@ -176,6 +216,15 @@ describe("the helper pool", () => {
     const second = await pool.work("h1", { free: 1, cached: [] });
     pool.events("h1", second.jobs[0].id, { log: "", result: { state: "success", description: "ok" } });
     expect((await b).state).toBe("success");
+  });
+
+  it("a helper that said it has no room while it holds none of our jobs is full until it asks with room again", async () => {
+    const pool = new HelperPool(Date.now, 0);
+    expect(pool.full("h1")).toBe(false);
+    await pool.work("h1", { free: 0, cached: [] });
+    expect(pool.full("h1")).toBe(true);
+    await pool.work("h1", { free: 1, cached: [] });
+    expect(pool.full("h1")).toBe(false);
   });
 
   it("a helper that goes silent loses its job; a late result is refused", async () => {
@@ -400,7 +449,12 @@ describe("a stage on a helper", () => {
     expect(run.status).toBe("merged");
     expect(remote.runs).toHaveLength(2);
     expect(t.started.sort()).toEqual(["e2e-1", "e2e-2"]);
-    for (const s of run.stages) expect(s.where).toEqual({ helperId: "h1", helper: "home-pc", fellBack: "the helper stopped answering" });
+    for (const s of run.stages) {
+      // When it was sent there and dropped: the place it held on the helper (src/core/busy.ts).
+      expect(s.where).toEqual({ helperId: "h1", helper: "home-pc", fellBack: "the helper stopped answering", sentAt: expect.any(Number), droppedAt: expect.any(Number) });
+      expect(s.where!.droppedAt!).toBeGreaterThanOrEqual(s.where!.sentAt!);
+      expect(s.slotAt!).toBeGreaterThanOrEqual(s.where!.droppedAt!);
+    }
     expect(t.runs.readLog(run.id, "e2e-1", 64 * 1024).text).toContain("home-pc: the helper stopped answering; it runs again here");
   });
 
@@ -720,6 +774,15 @@ describe.skipIf(process.platform === "win32")("a helper runs a stage end to end"
 });
 
 describe("what goes to a helper", () => {
+  it("at start, what packing for helpers left behind (a crash before a run's cleanup) is deleted", () => {
+    const work = mkdtempSync(path.join(os.tmpdir(), "rb-bundles-"));
+    mkdirSync(path.join(work, "helper-bundles", "run-1"), { recursive: true });
+    writeFileSync(path.join(work, "helper-bundles", "run-1", "deps-x.tar.zst"), "x");
+    clearHelperBundles(work);
+    expect(existsSync(path.join(work, "helper-bundles"))).toBe(false);
+    clearHelperBundles(work);
+  });
+
   it("a stage packed for a helper shows as on its way there, with what is packed, until the job goes out", async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "rb-coming-"));
     const tree = path.join(root, "tree");
@@ -729,24 +792,27 @@ describe("what goes to a helper", () => {
     writeFileSync(path.join(tree, "index.js"), "1");
     const store = new HelperStore(null);
     const { id } = store.pair({ code: store.createCode(false).code, name: "pc", info: { system: "", arch: "", cpus: 4, memoryMb: 8192 } }, "127.0.0.1");
+    store.heartbeat(id, { state: "ready", version: "v1", info: { system: "", arch: "", cpus: 4, memoryMb: 8192 }, update: "" }, "127.0.0.1");
     let atSubmit: unknown = null;
     let remote!: HelperRemote;
     const pool = {
       hasDeps: () => false,
       load: () => 0,
+      polling: () => true,
+      full: () => false,
       submit: async (): Promise<RemoteOutcome> => {
         atSubmit = remote.coming(id);
         return { state: "success", description: "ok" } as RemoteOutcome;
       },
     } as unknown as HelperPool;
-    remote = new HelperRemote(store, pool, { version: "", workDir: path.join(root, "work"), enabled: () => true });
+    remote = new HelperRemote(store, pool, { version: "v1", workDir: path.join(root, "work"), enabled: () => true });
     const repo = repoSchema.parse({ repo: "acme/app" });
     const run = remote.run(id, {
       runId: "r1",
       generation: 0,
       job: { repo: "acme/app", number: 7, sha: "a", baseSha: "b", mergeSha: "c" },
       repo,
-      stage: { id: "e2e-1", name: "Playwright 1/3", steps: [] } as unknown as RemoteStageInput["stage"],
+      stage: { id: "e2e-1", name: "Playwright 1/3", steps: [{ name: "x", run: "true", env: {}, timeoutMinutes: 5 }] } as unknown as RemoteStageInput["stage"],
       tree,
       signal: new AbortController().signal,
       handlers: {} as RemoteStageInput["handlers"],
@@ -763,14 +829,15 @@ describe("what goes to a helper", () => {
   it("a stage whose files could not be packed is no longer on its way", async () => {
     const store = new HelperStore(null);
     const { id } = store.pair({ code: store.createCode(false).code, name: "pc", info: { system: "", arch: "", cpus: 4, memoryMb: 8192 } }, "127.0.0.1");
+    store.heartbeat(id, { state: "ready", version: "v1", info: { system: "", arch: "", cpus: 4, memoryMb: 8192 }, update: "" }, "127.0.0.1");
     const root = mkdtempSync(path.join(os.tmpdir(), "rb-coming-"));
-    const remote = new HelperRemote(store, { hasDeps: () => false, load: () => 0 } as unknown as HelperPool, { version: "", workDir: path.join(root, "work"), enabled: () => true });
+    const remote = new HelperRemote(store, { hasDeps: () => false, load: () => 0 } as unknown as HelperPool, { version: "v1", workDir: path.join(root, "work"), enabled: () => true });
     const outcome = await remote.run(id, {
       runId: "r2",
       generation: 0,
       job: { repo: "acme/app", number: 8, sha: "a", baseSha: "b", mergeSha: "c" },
       repo: repoSchema.parse({ repo: "acme/app" }),
-      stage: { id: "e2e-1", name: "Playwright 1/3", steps: [] } as unknown as RemoteStageInput["stage"],
+      stage: { id: "e2e-1", name: "Playwright 1/3", steps: [{ name: "x", run: "true", env: {}, timeoutMinutes: 5 }] } as unknown as RemoteStageInput["stage"],
       tree: path.join(root, "missing"),
       signal: new AbortController().signal,
       handlers: {} as RemoteStageInput["handlers"],
@@ -787,9 +854,10 @@ describe("what goes to a helper", () => {
     const store = new HelperStore(null);
     // 4 CPUs and 8 GB: room for two stages.
     const { id } = store.pair({ code: store.createCode(false).code, name: "pc", info: { system: "", arch: "", cpus: 4, memoryMb: 8192 } }, "127.0.0.1");
+    store.heartbeat(id, { state: "ready", version: "v1", info: { system: "", arch: "", cpus: 4, memoryMb: 8192 }, update: "" }, "127.0.0.1");
     let submitted = 0;
-    const pool = { hasDeps: () => false, load: () => 0, submit: async () => (submitted++, { state: "success", description: "ok" }) } as unknown as HelperPool;
-    const remote = new HelperRemote(store, pool, { version: "", workDir: path.join(root, "work"), enabled: () => true });
+    const pool = { hasDeps: () => false, load: () => 0, polling: () => true, full: () => false, submit: async () => (submitted++, { state: "success", description: "ok" }) } as unknown as HelperPool;
+    const remote = new HelperRemote(store, pool, { version: "v1", workDir: path.join(root, "work"), enabled: () => true });
     const a = remote.reserve(id, { repo: "acme/app", number: 7, stage: "Playwright 1/3" });
     const b = remote.reserve(id, { repo: "acme/app", number: 7, stage: "Playwright 2/3" });
     // Shown on the helper from the choice on, before anything is packed.
@@ -799,7 +867,7 @@ describe("what goes to a helper", () => {
       generation: 0,
       job: { repo: "acme/app", number: 7, sha: "a", baseSha: "b", mergeSha: "c" },
       repo: repoSchema.parse({ repo: "acme/app" }),
-      stage: { id: stage, name: stage, steps: [] } as unknown as RemoteStageInput["stage"],
+      stage: { id: stage, name: stage, steps: [{ name: "x", run: "true", env: {}, timeoutMinutes: 5 }] } as unknown as RemoteStageInput["stage"],
       tree,
       signal: new AbortController().signal,
       handlers: {} as RemoteStageInput["handlers"],
@@ -818,6 +886,39 @@ describe("what goes to a helper", () => {
     b.release();
     a.release();
     expect(remote.coming(id)).toEqual([]);
+  });
+
+  it("a shard's report written the Windows way goes with \"/\"; one a helper would refuse runs here, and a cancel while packing ends it at once", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "rb-report-"));
+    const tree = path.join(root, "tree");
+    mkdirSync(tree, { recursive: true });
+    writeFileSync(path.join(tree, "index.js"), "1");
+    const store = new HelperStore(null);
+    const info = { system: "", arch: "", cpus: 4, memoryMb: 8192 };
+    const { id } = store.pair({ code: store.createCode(false).code, name: "pc", info }, "127.0.0.1");
+    store.heartbeat(id, { state: "ready", version: "v1", info, update: "" }, "127.0.0.1");
+    const sent: { report?: string }[] = [];
+    const pool = { hasDeps: () => false, load: () => 0, polling: () => true, full: () => false, submit: async (_h: string, a: { report?: string }) => (sent.push(a), { state: "success", description: "ok" }) } as unknown as HelperPool;
+    const remote = new HelperRemote(store, pool, { version: "v1", workDir: path.join(root, "work"), enabled: () => true });
+    const input = (report: string, signal = new AbortController().signal): RemoteStageInput => ({
+      runId: `r-${report.length}-${signal.aborted}`,
+      generation: 0,
+      job: { repo: "acme/app", number: 7, sha: "a", baseSha: "b", mergeSha: "c" },
+      repo: repoSchema.parse({ repo: "acme/app" }),
+      stage: { id: "unit-1", name: "unit 1/2", steps: [{ name: "x", run: "true", env: {}, timeoutMinutes: 5 }] } as unknown as RemoteStageInput["stage"],
+      tree,
+      signal,
+      handlers: {} as RemoteStageInput["handlers"],
+      shard: { files: [{ path: "shard-1.txt", content: "a.test.ts\n" }], report: report },
+    });
+    expect((await remote.run(id, input("reports\\junit-1.xml"))).state).toBe("success");
+    expect(sent.at(-1)?.report).toBe("reports/junit-1.xml");
+    expect(await remote.run(id, input("reports/junit\u0001.xml"))).toMatchObject({ state: "error", lost: true });
+    expect(sent).toHaveLength(1);
+    const stop = new AbortController();
+    stop.abort("cancelled");
+    expect(await remote.run(id, input("reports/junit-2.xml", stop.signal))).toMatchObject({ state: "cancelled" });
+    expect(sent).toHaveLength(1);
   });
 
   it("helperSkip paths stay here (counted from the workspace's top); the rest of their folder goes", async () => {

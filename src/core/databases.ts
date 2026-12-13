@@ -57,12 +57,28 @@ export function databaseName(repo: string, number: number, id: string, stageId?:
   return `${name.slice(0, MAX_NAME - 9)}_${createHash("sha256").update(name).digest("hex").slice(0, 8)}`;
 }
 
+/** Waits for `work`, or rejects with the reason once `signal` is aborted (a cancelled run does not wait). */
+function untilAborted(work: Promise<void>, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    void work.then(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    });
+  });
+}
+
 /** What a run needs from the database servers (overridable for tests). */
 export type DatabaseOps = {
   /** Makes a fresh, empty database and its role (dropping leftovers of the same name), starting its server first. */
   create: (kind: DatabaseKind, name: string, signal: AbortSignal, progress: (text: string) => void, options?: DatabaseOptions) => Promise<void>;
-  /** Drops it and its role; never stopped from outside (it cleans up after a cancel). */
-  drop: (kind: DatabaseKind, name: string) => Promise<void>;
+  /**
+   * Drops it and its role; never stopped from outside (it cleans up after a cancel). False when
+   * nothing was dropped (no server to drop it on: it goes at the next start).
+   */
+  drop: (kind: DatabaseKind, name: string) => Promise<boolean | void>;
   /** The address the stages get: the database's own role, never the admin account. */
   url: (kind: DatabaseKind, name: string) => string;
 };
@@ -198,6 +214,8 @@ export class DatabaseServers extends EventEmitter implements DatabaseOps {
   private readonly fencing = new Set<DatabaseKind>();
   private written = "";
   private timer: NodeJS.Timeout | null = null;
+  /** The drop of what runs before the start left: a run creates its databases only after it. */
+  private leftovers: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly dir: string,
@@ -220,7 +238,8 @@ export class DatabaseServers extends EventEmitter implements DatabaseOps {
 
   /** Drops databases left behind by runs that did not finish (a restart), then keeps the wanted file current. */
   start(): void {
-    void this.dropLeftovers();
+    // It logs its own failures; never a reason for a run's create to fail.
+    this.leftovers = this.dropLeftovers().catch(() => undefined);
     this.timer = setInterval(() => this.writeWanted(), 10_000);
     this.timer.unref();
     this.config.on("change", () => this.writeWanted());
@@ -300,7 +319,10 @@ export class DatabaseServers extends EventEmitter implements DatabaseOps {
     const wanted: WantedServers = {};
     for (const kind of DATABASE_SERVER_KINDS) {
       if (this.external[kind]) continue;
-      wanted[kind] = { wanted: this.wanted(kind), memoryMb: settings[kind].memoryMb, password: this.adminPassword };
+      // A server running with other memory than set is let go once no run uses it: the next run starts it with the new memory.
+      const { status } = this.status(kind);
+      const resize = status?.state === "running" && !!status.memoryMb && status.memoryMb !== settings[kind].memoryMb && !this.live.get(kind)!.size;
+      wanted[kind] = { wanted: this.wanted(kind) && !resize, memoryMb: settings[kind].memoryMb, password: this.adminPassword };
       if (!wanted[kind]!.wanted) this.ready.delete(kind);
     }
     const text = wantedFile(wanted);
@@ -354,6 +376,8 @@ export class DatabaseServers extends EventEmitter implements DatabaseOps {
     // Counted before the start, so the server is not stopped while this run waits for it.
     const password = randomBytes(24).toString("hex");
     this.live.get(kind)!.set(name, password);
+    // A run started again right after a restart uses the same names as the one it replaces.
+    await untilAborted(this.leftovers, signal);
     await this.ensure(kind, signal, progress);
     if (signal.aborted) throw signal.reason;
     // Fenced from before its role exists, so a database it makes is never open for long.
@@ -373,9 +397,13 @@ export class DatabaseServers extends EventEmitter implements DatabaseOps {
     this.emit("change");
   }
 
-  async drop(kind: DatabaseKind, name: string): Promise<void> {
+  async drop(kind: DatabaseKind, name: string): Promise<boolean> {
     try {
-      if (this.ready.has(kind)) await this.sql(this.admin(kind), dropSql(name));
+      // Tried whenever there is a server to drop it on, not only while `ready` is set: a failed
+      // start of another run clears that, and its databases would stay behind.
+      if (!this.external[kind] && this.status(kind).status?.state !== "running") return false;
+      await this.sql(this.admin(kind), dropSql(name));
+      return true;
     } finally {
       this.live.get(kind)!.delete(name);
       this.creators.get(kind)!.delete(name);
@@ -394,8 +422,21 @@ export class DatabaseServers extends EventEmitter implements DatabaseOps {
       try {
         const rows = await this.sql(this.admin(kind), "SELECT datname FROM pg_database WHERE datname LIKE 'rb\\_%' UNION SELECT rolname FROM pg_roles WHERE rolname LIKE 'rb\\_%';\n");
         const names = [...new Set(rows.split("\n").map((n) => n.trim()))].filter((n) => NAME.test(n) && !this.live.get(kind)!.has(n));
-        for (const name of names) await this.sql(this.admin(kind), dropSql(name));
-        if (names.length) log(`dropped ${names.length} ${DATABASE_SERVERS[kind].label} database(s) left by runs that did not finish`);
+        // One that cannot be dropped (a role something still depends on) does not keep the rest.
+        let dropped = 0;
+        const failed: string[] = [];
+        for (const name of names) {
+          if (this.live.get(kind)!.has(name)) continue;
+          try {
+            await this.sql(this.admin(kind), dropSql(name));
+            dropped++;
+          } catch (error) {
+            failed.push(name);
+            log(`could not drop the leftover ${DATABASE_SERVERS[kind].label} database ${name}: ${errorMessage(error)}`);
+          }
+        }
+        if (dropped) log(`dropped ${dropped} ${DATABASE_SERVERS[kind].label} database(s) left by runs that did not finish`);
+        if (failed.length) log(`${failed.length} leftover ${DATABASE_SERVERS[kind].label} database(s) could not be dropped: ${failed.join(", ")}`);
       } catch (error) {
         log(`could not look for leftover ${DATABASE_SERVERS[kind].label} databases: ${errorMessage(error)}`);
       }

@@ -1,7 +1,8 @@
 import { EventEmitter } from "node:events";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
-import { ansiStripper, readJson, stripAnsi, writeFileAtomic } from "../util.js";
+import { ansiStripper, log, readJson, stripAnsi, writeFileAtomic } from "../util.js";
+import { type BusySpans, busySpans } from "./busy.js";
 import type { StageState } from "./scheduler.js";
 
 export type RunStatus = "running" | "merged" | "passed" | "failed" | "error" | "cancelled" | "superseded" | "stale" | "conflict" | "requeued";
@@ -40,6 +41,9 @@ export type ReviewProgress = {
   posted?: boolean;
 };
 
+/** Where a stage or shard ran when it went to a helper. Older runs have no `sentAt` and `droppedAt`. */
+export type HelperWhere = { helperId: string; helper: string; fellBack?: string; sentAt?: number; droppedAt?: number };
+
 export type StageRun = {
   id: string;
   name: string;
@@ -61,8 +65,11 @@ export type StageRun = {
   firstPart?: { startedAt: number; finishedAt: number; batches: number };
   /** A command stage: when it got its room here (src/core/stage-slots.ts); it waited from startedAt until then. */
   slotAt?: number;
-  /** A command stage that went to a helper (src/helpers/); `fellBack`: why it then ran here after all. */
-  where?: { helperId: string; helper: string; fellBack?: string };
+  /**
+   * A command stage that went to a helper (src/helpers/); `fellBack`: why it then ran here after all,
+   * and when it was sent there and dropped (the place it held there, src/core/busy.ts).
+   */
+  where?: HelperWhere;
   /** A command stage: the most memory its processes took together, in MB (Linux only). */
   peakMemoryMb?: number;
   /** A stage split into shards (src/core/shards.ts): how it was split, and each shard. */
@@ -111,8 +118,8 @@ export type ShardRun = {
   files: number;
   /** When it should end, ms after the stage started. */
   plannedMs: number;
-  /** On a helper; `fellBack`: why it then ran here after all. */
-  where?: { helperId: string; helper: string; fellBack?: string };
+  /** On a helper; `fellBack`: why it then ran here after all (and when it was sent there and dropped). */
+  where?: HelperWhere;
   startedAt?: number;
   /** Here: when it got its room. */
   slotAt?: number;
@@ -142,6 +149,9 @@ export type GateChecks = { stagesPassed: boolean; open: boolean; headUnchanged: 
 
 /** `not_reviewed`: an AI review stage that could not prove it read every line (the run is an `error`). */
 export type RunFilterStatus = RunStatus | "not_reviewed";
+/** One ended run on the activity map: when it ended and how. */
+export type ActivityRun = { at: number; status: RunStatus; notReviewed?: true };
+
 export type RunFilter = { repo?: string; number?: number; status?: RunFilterStatus[]; query?: string; limit?: number; offset?: number };
 
 export const isNotReviewed = (run: RunRecord) => run.stages.some((s) => s.review?.verdict === "not_reviewed");
@@ -189,6 +199,26 @@ export type RunRecord = {
 };
 
 const LIVE_TAIL_BYTES = 64 * 1024;
+/**
+ * The most one stage log keeps (bytes, after terminal escapes are removed). Pull request code
+ * writes it: a test looping over a print would otherwise fill the data volume.
+ */
+export const LOG_LIMIT_BYTES = 64 * 1024 * 1024;
+
+/** A run file the history can use: the fields the store itself reads. */
+function isRunRecord(value: unknown): value is RunRecord {
+  const r = value as Partial<RunRecord> | null;
+  return (
+    !!r &&
+    typeof r === "object" &&
+    typeof r.id === "string" &&
+    typeof r.repo === "string" &&
+    typeof r.number === "number" &&
+    typeof r.startedAt === "number" &&
+    typeof r.status === "string" &&
+    Array.isArray(r.stages)
+  );
+}
 
 /**
  * Run history and logs in the data volume: one JSON file per run, one log file per stage. Updates
@@ -198,18 +228,42 @@ export class RunStore extends EventEmitter {
   private readonly runs = new Map<string, RunRecord>();
   /** Per log being written: its output without terminal escape sequences, even split across chunks. */
   private readonly strippers = new Map<string, (chunk: string) => string>();
+  /** Per log being written: the bytes it holds, and whether it reached the limit or failed to write. */
+  private readonly logs = new Map<string, { bytes: number; stopped: boolean }>();
+  /** What could not be written to the disk was logged once (a full disk repeats on every write). */
+  private writeFailed = false;
 
   constructor(
     private readonly runsDir: string,
-    private readonly logsDir: string
+    private readonly logsDir: string,
+    private readonly logLimitBytes = LOG_LIMIT_BYTES
   ) {
     super();
     this.setMaxListeners(100);
     mkdirSync(runsDir, { recursive: true });
     mkdirSync(logsDir, { recursive: true });
     for (const file of readdirSync(runsDir)) {
+      // Left by a write cut off by a crash or a full disk.
+      if (file.endsWith(".tmp")) {
+        rmSync(path.join(runsDir, file), { force: true });
+        continue;
+      }
       if (!file.endsWith(".json")) continue;
-      const run = readJson<RunRecord>(path.join(runsDir, file));
+      let run: RunRecord | null;
+      try {
+        const data = readJson<unknown>(path.join(runsDir, file));
+        if (data !== null && !isRunRecord(data)) throw new Error("not a run record");
+        run = data;
+      } catch (error) {
+        // One damaged file (a power cut right after a run started) must not keep the bot from starting.
+        log(`run file ${file} is damaged (${(error as Error).message}): kept as ${file}.corrupt`);
+        try {
+          renameSync(path.join(runsDir, file), path.join(runsDir, `${file}.corrupt`));
+        } catch {
+          // Read again at the next start.
+        }
+        continue;
+      }
       if (!run) continue;
       // A run that was going when the bot stopped is over.
       if (run.status === "running") {
@@ -217,7 +271,7 @@ export class RunStore extends EventEmitter {
         run.outcome = "Interrupted by a restart";
         run.finishedAt = run.finishedAt ?? Date.now();
         for (const s of run.stages) if (s.state === "running" || s.state === "pending") s.state = s.state === "running" ? "error" : "skipped";
-        writeFileAtomic(path.join(runsDir, file), JSON.stringify(run, null, 2));
+        this.write(run);
       }
       this.runs.set(run.id, run);
     }
@@ -228,7 +282,7 @@ export class RunStore extends EventEmitter {
       const key = `${run.repo.toLowerCase()}#${run.number}`;
       if (run.attempt === undefined) {
         run.attempt = (counted.get(key) ?? 0) + 1;
-        writeFileAtomic(path.join(runsDir, `${run.id}.json`), JSON.stringify(run, null, 2));
+        this.write(run);
       }
       counted.set(key, Math.max(counted.get(key) ?? 0, run.attempt));
     }
@@ -262,8 +316,27 @@ export class RunStore extends EventEmitter {
 
   save(run: RunRecord): void {
     this.runs.set(run.id, run);
-    writeFileAtomic(path.join(this.runsDir, `${run.id}.json`), JSON.stringify(run, null, 2));
+    this.write(run);
     this.emit("run", structuredClone(run));
+  }
+
+  /**
+   * Writes a run file. A failed write (a full disk) never throws into the run or the start: the run
+   * stays as it is in memory, and the failure is logged once until a write succeeds again.
+   */
+  private write(run: RunRecord): void {
+    try {
+      writeFileAtomic(path.join(this.runsDir, `${run.id}.json`), JSON.stringify(run, null, 2));
+      this.writeFailed = false;
+    } catch (error) {
+      this.diskError(`run ${run.id}`, error);
+    }
+  }
+
+  private diskError(what: string, error: unknown): void {
+    if (this.writeFailed) return;
+    this.writeFailed = true;
+    log(`could not write ${what} to the disk: ${(error as Error).message}`);
   }
 
   get(id: string): RunRecord | undefined {
@@ -293,6 +366,27 @@ export class RunStore extends EventEmitter {
       if ((r.status === "error" || r.status === "failed") && isNotReviewed(r)) add("not_reviewed");
     }
     return out;
+  }
+
+  /**
+   * The runs that ended since `since`, oldest first: when each ended and how, for the activity map
+   * of the overview (the browser sorts them into its own days and hours). A run that ended not
+   * reviewed carries `notReviewed`; one still running is left out.
+   */
+  activity(since: number): ActivityRun[] {
+    const out: ActivityRun[] = [];
+    for (const r of this.runs.values()) {
+      if (r.status === "running" || r.finishedAt === undefined || r.finishedAt < since) continue;
+      const item: ActivityRun = { at: r.finishedAt, status: r.status };
+      if ((r.status === "error" || r.status === "failed") && isNotReviewed(r)) item.notReviewed = true;
+      out.push(item);
+    }
+    return out.sort((a, b) => a.at - b.at);
+  }
+
+  /** The places the runs held since `since`, here and on each helper (src/core/busy.ts). */
+  busy(since: number): BusySpans {
+    return busySpans(this.runs.values(), since);
   }
 
   private matching(filter: RunFilter): RunRecord[] {
@@ -325,11 +419,38 @@ export class RunStore extends EventEmitter {
     const key = `${runId}/${stream}`;
     let strip = this.strippers.get(key);
     if (!strip) this.strippers.set(key, (strip = ansiStripper()));
-    const text = strip(output);
+    let state = this.logs.get(key);
+    if (!state) {
+      this.logs.set(key, (state = { bytes: existsSync(file) ? statSync(file).size : 0, stopped: false }));
+      try {
+        mkdirSync(path.dirname(file), { recursive: true });
+      } catch (error) {
+        this.diskError(`the log ${key}`, error);
+      }
+    }
+    if (state.stopped) return;
+    let text = strip(output);
     if (!text) return;
-    mkdirSync(path.dirname(file), { recursive: true });
-    appendFileSync(file, text);
+    const bytes = Buffer.byteLength(text);
+    if (state.bytes + bytes > this.logLimitBytes) {
+      // The rest of the output is dropped: the step goes on, its result does not change.
+      state.stopped = true;
+      text = `\n… output cut here: the log reached its limit of ${Math.round(this.logLimitBytes / (1024 * 1024))} MB\n`;
+    }
+    try {
+      appendFileSync(file, text);
+      state.bytes += bytes;
+    } catch (error) {
+      // A full disk: the step goes on without its log rather than the bot stopping.
+      this.diskError(`the log ${key}`, error);
+      return;
+    }
     this.emit("log", { runId, stream, text });
+  }
+
+  /** Whether a log reached its limit (what came after was dropped). */
+  logCut(runId: string, stream: string): boolean {
+    return this.logs.get(`${runId}/${stream}`)?.stopped ?? false;
   }
 
   /** The last `bytes` of a log. */
@@ -369,6 +490,7 @@ export class RunStore extends EventEmitter {
       rmSync(path.join(this.runsDir, `${run.id}.json`), { force: true });
       rmSync(path.join(this.logsDir, run.id), { recursive: true, force: true });
       for (const key of this.strippers.keys()) if (key.startsWith(`${run.id}/`)) this.strippers.delete(key);
+      for (const key of this.logs.keys()) if (key.startsWith(`${run.id}/`)) this.logs.delete(key);
       removed++;
     }
     return removed;

@@ -21,6 +21,8 @@ const state = {
   /** Live log on the overview: keep scrolled to the newest output. */
   follow: true,
   stats: null,
+  /** The overview's activity map: the runs that ended over the last days (GET /api/activity). */
+  activity: null,
 };
 
 // ---------- helpers ----------
@@ -44,6 +46,7 @@ function h(tag, attrs, ...children) {
 }
 
 const OFFLINE = "ReviewBot is not responding: the server is stopped or restarting. Try again in a moment.";
+const SIGNED_OUT = "You were signed out. Your unsaved changes are still here: sign in again in another tab, then save.";
 
 /** fetch, with a readable error when the server cannot be reached at all (the browser only says "Failed to fetch"). */
 async function request(url, init) {
@@ -63,6 +66,8 @@ async function api(method, path, body) {
   });
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && path !== "/login" && path !== "/password") {
+    // Unsaved changes on the page stay: signing in again in another tab (the cookie is shared) lets them be saved.
+    if (live.unsaved && live.unsaved()) throw new Error(SIGNED_OUT);
     showLogin();
     throw new Error("Log in first");
   }
@@ -109,10 +114,48 @@ const agoText = (ms) => h("span", { "data-ago": String(ms) }, ago(ms));
 /** The running time of something not finished yet, also kept current. */
 const durationText = (start) => h("span", { "data-since": String(start) }, duration(start));
 
+/** The hour the overview's activity map was last drawn for, and when its numbers were last loaded. */
+let activityHour = "";
+let statsLoadedAt = 0;
+/** How often an open overview loads the day's numbers again, so "Last 24 h" moves on without runs ending. */
+const STATS_REFRESH_MS = 10 * 60_000;
+
 setInterval(() => {
   for (const el of document.querySelectorAll("[data-ago]")) el.textContent = ago(Number(el.dataset.ago));
   for (const el of document.querySelectorAll("[data-since]")) el.textContent = duration(Number(el.dataset.since));
+  // An overview left open (overnight, a weekend): a new hour or day moves the map, and the numbers are reloaded now and then.
+  if (currentPage() !== "dashboard" || !state.session || !state.session.authenticated) return;
+  const now = new Date();
+  const hour = `${dayKey(now)}-${now.getHours()}`;
+  if (Date.now() - statsLoadedAt > STATS_REFRESH_MS) refreshStats();
+  else if (activityHour && hour !== activityHour) renderActivity();
+  activityHour = hour;
 }, 15000);
+
+/**
+ * Copies text. The clipboard API exists only on https and localhost; on plain http elsewhere the
+ * text is copied through a selection, or the person is told to copy it by hand.
+ */
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.readOnly = true;
+  area.style.position = "fixed";
+  area.style.opacity = "0";
+  // Inside an open modal dialog everything else is inert: the selection must be made in the dialog.
+  const active = document.activeElement;
+  (active && active.closest("dialog[open]") || document.body).append(area);
+  area.select();
+  let copied = false;
+  try {
+    copied = document.execCommand("copy");
+  } catch {
+    // Not allowed here.
+  }
+  area.remove();
+  if (!copied) throw new Error("This browser copies only on https or localhost: select the text and press Ctrl+C.");
+}
 
 /**
  * What the open page wants to hear about live changes (set by the page, cleared on navigation):
@@ -317,7 +360,11 @@ async function boot() {
     showLogin();
   });
   window.addEventListener("hashchange", route);
-  state.session = await request("/api/session").then((r) => r.json());
+  try {
+    state.session = await request("/api/session").then((r) => r.json());
+  } catch {
+    return startFailed();
+  }
   document.getElementById("version").textContent = `build ${state.session.version}`;
   // Said once after the reload that follows an update.
   let updated = null;
@@ -330,12 +377,32 @@ async function boot() {
   }
   if (!state.session.authenticated) return showLogin(updated && `${updated.text}. Sign in to continue.`);
   if (updated) toast(`${updated.text}.`, !!updated.error);
-  start();
+  start().catch(startFailed);
+}
+
+/**
+ * The page could not load what it needs (ReviewBot restarting, a proxy's error): it says so instead of
+ * staying blank, and tries again by itself every few seconds.
+ */
+function startFailed() {
+  // Signed out meanwhile: the sign-in form is what the page shows.
+  if (state.session && !state.session.authenticated) return;
+  stopEvents();
+  const main = document.getElementById("main");
+  main.replaceChildren(h("div", { class: "panel", role: "alert" }, OFFLINE, " ", h("button", { type: "button", class: "small", onclick: () => location.reload() }, "Retry")));
+  clearTimeout(startFailed.timer);
+  startFailed.timer = setTimeout(async () => {
+    if (!state.session) return location.reload();
+    if (!(await serverVersion())) return startFailed();
+    start().catch(startFailed);
+  }, 5000);
 }
 
 /** `note`: why the sign-in is asked for again (after an update). */
 function showLogin(note) {
   stopEvents();
+  // Not signed in any more: routing and the reconnect polling stop until the next sign-in.
+  if (state.session) state.session.authenticated = false;
   document.getElementById("side").hidden = true;
   document.getElementById("banner").hidden = true;
   const main = document.getElementById("main");
@@ -356,7 +423,8 @@ function showLogin(note) {
             try {
               const res = await api("POST", "/login", { password: input.value });
               state.session = { ...state.session, authenticated: true, defaultPassword: res.defaultPassword };
-              start();
+              // Signed in: a page that cannot load now says so and tries again, as at boot.
+              start().catch(startFailed);
             } catch (err) {
               error.textContent = err.message;
             }
@@ -393,6 +461,7 @@ async function loadConfig() {
 }
 
 async function loadStats() {
+  statsLoadedAt = Date.now();
   const data = await act(() => api("GET", "/stats?hours=24"));
   if (!data) return;
   state.stats = data.counts;
@@ -420,12 +489,15 @@ function renderSideFoot() {
 function renderSideRepos() {
   const el = document.getElementById("side-repos");
   if (!el || !state.config) return;
-  const hash = decodeURIComponent(location.hash || "");
+  const hash = hashPath("");
   el.replaceChildren(...state.config.repos.map((r) => {
     const active = hash.toLowerCase() === `#/repos/${r.repo}`.toLowerCase();
     return h("a", { href: `#/repos/${r.repo}`, class: active ? "active" : null, "aria-current": active ? "page" : null, title: r.repo }, r.repo.split("/").pop());
   }));
 }
+
+/** Whether the page already said it was signed out while it keeps unsaved changes (said once, not at every retry). */
+let signedOutSaid = false;
 
 function startEvents(reconnect = false) {
   stopEvents();
@@ -434,26 +506,47 @@ function startEvents(reconnect = false) {
   let opened = reconnect;
   es.onopen = () => {
     setConn(true);
-    // A reconnect may reach a ReviewBot that was updated meanwhile.
-    if (opened) checkVersionAfterReconnect();
+    signedOutSaid = false;
+    // A reconnect may reach a ReviewBot that was updated meanwhile, and the page missed what happened
+    // while it was away (the configuration comes with the connection).
+    if (opened) {
+      checkVersionAfterReconnect();
+      reloadAfterReconnect();
+    }
     opened = true;
   };
   es.onerror = () => {
     setConn(false);
     connectionLost();
     // The browser reconnects by itself after a dropped connection, but gives up for good after an
-    // error answer (a proxy's 502 while ReviewBot restarts): then this page starts over.
+    // error answer (a proxy's 502 while ReviewBot restarts, or 401 once the session ended): then this
+    // page asks whether it is still signed in, and starts over if so.
     if (es.readyState === EventSource.CLOSED) {
-      setTimeout(() => {
-        if (state.events === es) startEvents(true);
-      }, 3000);
       checkVersionAfterReconnect();
+      setTimeout(async () => {
+        if (state.events !== es) return;
+        let session = null;
+        try {
+          session = await request("/api/session").then((r) => r.json());
+        } catch {
+          // Not answering: try again below.
+        }
+        if (state.events !== es) return;
+        if (session && session.authenticated === false) {
+          if (!(live.unsaved && live.unsaved())) return showLogin();
+          // Unsaved changes stay on the page; it keeps asking until the person signs in again (in another tab).
+          if (!signedOutSaid) toast(SIGNED_OUT, true);
+          signedOutSaid = true;
+        }
+        startEvents(true);
+      }, 3000);
     }
   };
   es.addEventListener("status", (e) => {
     const before = state.status;
     state.status = JSON.parse(e.data);
     holdFinished(before, state.status);
+    forgetRuns();
     renderSideFoot();
     const page = currentPage();
     if (page === "dashboard") renderDashboardParts();
@@ -510,7 +603,7 @@ function startEvents(reconnect = false) {
   es.addEventListener("log", (e) => {
     const entry = JSON.parse(e.data);
     const view = state.logView;
-    if (view && view.runId === entry.runId && view.stream === entry.stream) appendLog(view, entry.text);
+    if (view && view.runId === entry.runId && view.stream === entry.stream) appendLog(view, entry.text, entry.end);
   });
 }
 
@@ -797,8 +890,35 @@ async function pollRestart() {
 
 // Bursts of events (a stage finishing posts several) cause one reload, not many.
 const refreshRecent = debounced(() => loadRecent(), 500);
-const refreshStats = debounced(() => loadStats(), 500);
+const refreshStats = debounced(() => { loadStats(); loadActivity(); }, 500);
 const refreshHistory = debounced(() => live.history && live.history(), 800);
+
+/**
+ * After the live events come back: what the open page shows may have changed meanwhile (a run ended,
+ * output was written), so a page without anything typed into it is drawn again.
+ */
+function reloadAfterReconnect() {
+  const page = currentPage();
+  if ((page === "run" || page === "dashboard") && !editing()) route();
+}
+
+/** The address after `#`, decoded; as typed when it does not decode (`#/runs/%E9`), so a bad link never throws. */
+function hashPath(empty) {
+  const hash = location.hash || empty;
+  try {
+    return decodeURIComponent(hash);
+  } catch {
+    return hash;
+  }
+}
+
+/** Runs kept for the page: the running and held ones and the open run; finished ones the page no longer shows are dropped. */
+function forgetRuns() {
+  const keep = new Set();
+  for (const job of [...state.status.running, ...state.held.map((x) => x.job)]) if (job.runId) keep.add(job.runId);
+  if (currentPage() === "run") keep.add(hashPath("").slice("#/runs/".length));
+  for (const id of Object.keys(state.runs)) if (!keep.has(id) && state.runs[id].status !== "running") delete state.runs[id];
+}
 
 function stopEvents() {
   if (state.events) state.events.close();
@@ -814,15 +934,42 @@ function logText(view) {
   return lines.length ? `${lines.join("\n")}\n` : "No error lines.";
 }
 
-/** Live output for the shown log. With Follow on (or already at the bottom) it stays scrolled down. */
-function appendLog(view, text) {
-  const el = view.el;
-  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+/**
+ * Live output for the shown log, drawn once per frame however many pieces arrive: a busy stage sends
+ * dozens a second, and each draw lays out the whole log. With Follow on (or already at the bottom) it
+ * stays scrolled down.
+ */
+function appendLog(view, text, end) {
+  if (view.loading) {
+    view.during.push({ text, end });
+    return;
+  }
   view.text += text;
+  view.pending += text;
   // Keeps the page fast during long runs.
   if (view.text.length > 400000) view.text = view.text.slice(-300000);
-  if (view.errorsOnly || el.textContent.length > 400000) el.textContent = logText(view);
-  else el.append(document.createTextNode(text));
+  if (!view.frame) view.frame = requestAnimationFrame(() => drawLog(view));
+}
+
+function drawLog(view) {
+  view.frame = 0;
+  const el = view.el;
+  const text = view.pending;
+  view.pending = "";
+  if (!text || state.logView !== view || !el.isConnected) return;
+  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+  // The first output replaces "No output yet."; a log grown too long is redrawn from its kept end.
+  if (view.placeholder || view.errorsOnly || view.shown + text.length > 400000) {
+    view.placeholder = false;
+    // Cut well below the limit, or every next piece would redraw it all again.
+    if (view.shown + text.length > 400000) view.text = view.text.slice(-300000);
+    const shown = logText(view);
+    el.textContent = shown;
+    view.shown = shown.length;
+  } else {
+    el.append(document.createTextNode(text));
+    view.shown += text.length;
+  }
   if ((state.follow && el.id === "live-log-pre") || atBottom) el.scrollTop = el.scrollHeight;
 }
 
@@ -840,8 +987,13 @@ function currentPage() {
   return "dashboard";
 }
 
+/** Counts the pages drawn: a page drawn after an await checks it is still the current one (`stale`). */
+let routeGen = 0;
+const stale = (gen) => gen !== routeGen;
+
 function route() {
   if (!state.session || !state.session.authenticated) return;
+  routeGen++;
   state.logView = null;
   for (const key of Object.keys(live)) delete live[key];
   const page = currentPage();
@@ -855,7 +1007,7 @@ function route() {
   const main = document.getElementById("main");
   main.classList.remove("bare");
   main.replaceChildren();
-  const hash = decodeURIComponent(location.hash || "#/");
+  const hash = hashPath("#/");
   if (state.helperMode?.on && page !== "settings" && page !== "updates") renderHelperOverview(main);
   else if (page === "dashboard") renderDashboard(main);
   else if (page === "history") renderHistory(main);
@@ -899,12 +1051,14 @@ function renderDashboard(main) {
         h("section", { class: "panel", id: "queue", "aria-labelledby": "queue-h" },
           h("div", { class: "panel-head" }, h("h2", { id: "queue-h" }, "Queue ", h("span", { class: "muted", id: "queue-count" }))),
           h("div", { id: "queue-list" })),
+        h("section", { class: "panel activity", id: "activity", "aria-labelledby": "activity-h" }),
         h("section", { class: "panel", id: "recent" }),
         h("section", { class: "panel", id: "repos-mini" })))
   );
   renderDashboardParts();
   loadRecent();
   loadStats();
+  loadActivity();
 }
 
 /** Which check of its pull request a run is ("attempt 3"), or null for a run without one (stale). */
@@ -926,6 +1080,154 @@ async function loadRecent() {
               h("div", { class: "meta" }, h("span", { class: "mono" }, short(r.sha)), " · ", agoText(r.startedAt), " · ", r.finishedAt ? duration(r.startedAt, r.finishedAt) : durationText(r.startedAt))),
             runBadge(r))))
       : h("div", { class: "empty" }, "No runs yet.")
+  );
+}
+
+// ---------- activity map ----------
+
+/** How many days the activity map on the overview shows, one row each (today on top). */
+const ACTIVITY_DAYS = 7;
+
+async function loadActivity() {
+  const data = await act(() => api("GET", `/activity?days=${ACTIVITY_DAYS}`));
+  if (!data || currentPage() !== "dashboard") return;
+  state.activity = data;
+  renderActivity();
+}
+
+/** A local day's key, so runs fall into the browser's own days and hours. */
+const dayKey = (d) => `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+const pad2 = (n) => String(n).padStart(2, "0");
+
+/**
+ * The runs that ended over the last days, by local day and hour: merged, not merged (failed,
+ * conflict, error, not reviewed) and the rest that ended without a verdict on the code (passed
+ * but not merged, cancelled). Superseded, stale and requeued runs are not outcomes and are left out.
+ */
+function activityGrid(data, now = new Date()) {
+  const days = [];
+  for (let i = 0; i < ACTIVITY_DAYS; i++) {
+    const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+    days.push({ date, key: dayKey(date), hours: Array.from({ length: 24 }, () => ({ merged: 0, failed: 0, conflict: 0, error: 0, notReviewed: 0, passed: 0, cancelled: 0 })) });
+  }
+  const byKey = new Map(days.map((d) => [d.key, d]));
+  for (const run of data.runs) {
+    const at = new Date(run.at);
+    const day = byKey.get(dayKey(at));
+    if (!day) continue;
+    const cell = day.hours[at.getHours()];
+    if (run.notReviewed) cell.notReviewed++;
+    else if (run.status in cell) cell[run.status]++;
+  }
+  for (const day of days) for (const cell of day.hours) cell.not = cell.failed + cell.conflict + cell.error + cell.notReviewed;
+  return days;
+}
+
+/** How bright a cell is for its number of pull requests, in four steps like a contribution map. */
+const activityLevel = (n, max) => (n <= 0 || !max ? 0 : n / max <= 0.25 ? 0.35 : n / max <= 0.5 ? 0.55 : n / max <= 0.75 ? 0.78 : 1);
+
+function renderActivity() {
+  const el = document.getElementById("activity");
+  const data = state.activity;
+  if (!el || !data) return;
+  const now = new Date();
+  const days = activityGrid(data, now);
+  let max = 0;
+  let merged = 0;
+  let not = 0;
+  const byHour = Array.from({ length: 24 }, () => ({ merged: 0, not: 0 }));
+  for (const day of days) day.hours.forEach((c, hour) => {
+    max = Math.max(max, c.merged + c.not);
+    merged += c.merged;
+    not += c.not;
+    byHour[hour].merged += c.merged;
+    byHour[hour].not += c.not;
+  });
+  const maxHour = Math.max(0, ...byHour.map((x) => x.merged + x.not));
+  const tip = h("div", { class: "activity-tip", role: "tooltip", id: "activity-tip", hidden: true });
+  const grid = h("div", { class: "activity-grid", onmouseleave: () => (tip.hidden = true) });
+
+  const show = (cellEl, lines) => {
+    tip.replaceChildren(...lines);
+    tip.hidden = false;
+    const left = cellEl.offsetLeft + cellEl.offsetWidth / 2 - tip.offsetWidth / 2;
+    tip.style.left = `${Math.max(-8, Math.min(grid.clientWidth - tip.offsetWidth + 8, left))}px`;
+    const below = cellEl.offsetTop + cellEl.offsetHeight + 6;
+    tip.style.top = `${below + tip.offsetHeight <= grid.clientHeight + 60 ? below : cellEl.offsetTop - tip.offsetHeight - 6}px`;
+  };
+  const tipLines = (day, hour, c) => {
+    const when = `${day.date.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" })} · ${pad2(hour)}:00–${pad2((hour + 1) % 24)}:00`;
+    const head = h("div", { class: "activity-tip-when" }, when);
+    const start = new Date(day.date.getFullYear(), day.date.getMonth(), day.date.getDate(), hour).getTime();
+    if (start > now.getTime()) return [head, h("div", { class: "muted" }, "Not yet.")];
+    if (data.historyFrom && start + 3600_000 <= data.historyFrom) return [head, h("div", { class: "muted" }, "Not in the history: older runs were deleted (Settings, run history).")];
+    const why = [c.failed && `${c.failed} failed`, c.conflict && `${c.conflict} conflict`, c.error && `${c.error} error`, c.notReviewed && `${c.notReviewed} not reviewed`].filter(Boolean);
+    const other = [c.passed && `${c.passed} passed, not merged`, c.cancelled && `${c.cancelled} cancelled`].filter(Boolean);
+    if (!c.merged && !c.not && !other.length) return [head, h("div", { class: "muted" }, "No pull requests finished.")];
+    return [
+      head,
+      h("div", { class: "activity-tip-row" }, h("span", { class: "ok-text" }, "Merged"), h("span", { class: "mono" }, String(c.merged))),
+      h("div", { class: "activity-tip-row" }, h("span", { class: "fail-text" }, "Not merged"), h("span", { class: "mono" }, String(c.not))),
+      why.length ? h("div", { class: "activity-tip-why" }, why.join(" · ")) : null,
+      other.length ? h("div", { class: "activity-tip-other" }, other.join(" · ")) : null
+    ].filter(Boolean);
+  };
+
+  days.forEach((day, i) => {
+    const rowMerged = day.hours.reduce((s, c) => s + c.merged, 0);
+    const rowNot = day.hours.reduce((s, c) => s + c.not, 0);
+    const label = i === 0 ? "Today" : day.date.toLocaleDateString("en-US", { weekday: "short" });
+    grid.append(
+      h("div", { class: `activity-day${i === 0 ? " today" : ""}`, title: day.date.toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" }) }, label),
+      ...day.hours.map((c, hour) => {
+        const start = new Date(day.date.getFullYear(), day.date.getMonth(), day.date.getDate(), hour).getTime();
+        const future = start > now.getTime();
+        const lost = !future && data.historyFrom && start + 3600_000 <= data.historyFrom;
+        const total = c.merged + c.not;
+        const cls = `activity-cell${future ? " future" : ""}${lost ? " lost" : ""}`;
+        const lines = tipLines(day, hour, c);
+        const cell = h("button", {
+          type: "button",
+          class: cls,
+          "aria-label": `${lines[0].textContent}: ${c.merged} merged, ${c.not} not merged`,
+          "aria-describedby": "activity-tip",
+          onmouseenter: (e) => show(e.currentTarget, tipLines(day, hour, c)),
+          onfocus: (e) => show(e.currentTarget, tipLines(day, hour, c)),
+          onblur: () => (tip.hidden = true)
+        },
+        total ? h("span", { class: "ok-part", style: { height: `${(c.merged / total) * 100}%`, opacity: String(activityLevel(total, max)) } }) : null,
+        total ? h("span", { class: "fail-part", style: { height: `${(c.not / total) * 100}%`, opacity: String(activityLevel(total, max)) } }) : null);
+        return cell;
+      }),
+      h("div", { class: "activity-sum mono" }, h("span", { class: "ok-text" }, String(rowMerged)), h("span", { class: "muted" }, "/"), h("span", { class: "fail-text" }, String(rowNot))));
+  });
+
+  const barH = (n) => (maxHour ? Math.round((n / maxHour) * 22) : 0);
+  el.replaceChildren(
+    h("div", { class: "panel-head" },
+      h("h2", { id: "activity-h" }, "Activity ", h("span", { class: "muted" }, `· ${ACTIVITY_DAYS} days`)),
+      h("span", { class: "activity-total" }, h("span", { class: "ok-text" }, `${merged} merged`), " · ", h("span", { class: "fail-text" }, `${not} not merged`))),
+    h("div", { class: "activity-wrap" }, grid, tip),
+    h("div", { class: "activity-grid activity-hours", "aria-hidden": "true" },
+      h("div", { class: "activity-day" }, "by hour"),
+      ...byHour.map((x) => {
+        const total = barH(x.merged + x.not);
+        const ok = x.merged + x.not ? Math.round((total * x.merged) / (x.merged + x.not)) : 0;
+        return h("div", { class: "activity-bar", title: `${x.merged} merged, ${x.not} not merged` },
+          h("span", { class: "ok-part", style: { height: `${ok}px` } }),
+          h("span", { class: "fail-part", style: { height: `${total - ok}px` } }));
+      }),
+      h("div", { class: "activity-day right" }, "per day")),
+    h("div", { class: "activity-grid activity-axis", "aria-hidden": "true" },
+      h("div", {}),
+      ...Array.from({ length: 24 }, (_, hour) => h("div", { class: "mono" }, hour % 6 === 0 ? pad2(hour) : "")),
+      h("div", {})),
+    h("div", { class: "activity-legend" },
+      h("span", { class: "activity-key" }, h("span", { class: "swatch ok" }), "merged"),
+      h("span", { class: "activity-key" }, h("span", { class: "swatch fail" }), "not merged"),
+      h("span", { class: "spacer" }),
+      h("span", {}, "brighter = more PRs")),
+    ...(data.historyFrom ? [h("div", { class: "activity-note" }, "The run history is full: hatched hours are older than the oldest run kept.")] : [])
   );
 }
 
@@ -1797,15 +2099,37 @@ async function selectLiveStream(run, stream) {
   await showLog(pre, run.id, stream);
 }
 
+/**
+ * The log of a stream: its tail from the server, then live output. Output that arrives while the
+ * tail loads is kept (`during`) and added after it, without what the tail already holds: each piece
+ * says where it ends in the log file (`end`, in bytes) and the tail how long the file was (`size`).
+ */
 async function showLog(pre, runId, stream, errorsOnly) {
-  const view = { runId, stream, el: pre, text: "", errorsOnly: !!errorsOnly };
+  const view = { runId, stream, el: pre, text: "", errorsOnly: !!errorsOnly, loading: true, during: [], pending: "", shown: 0, placeholder: true, frame: 0 };
   state.logView = view;
   pre.textContent = "Loading…";
   const data = await act(() => api("GET", `/runs/${encodeURIComponent(runId)}/logs/${encodeURIComponent(stream)}?bytes=262144`));
   if (state.logView !== view) return;
-  view.text = data ? (data.truncated ? "… (earlier output cut; download the full log)\n" : "") + data.text : "";
-  pre.textContent = data && data.text ? logText(view) : "No output yet.";
+  view.loading = false;
+  const tail = data ? data.text : "";
+  view.text = data ? (data.truncated ? "… (earlier output cut; download the full log)\n" : "") + tail : "";
+  const size = data ? data.size || 0 : 0;
+  const late = view.during.map((piece) => (piece.end == null ? piece.text : afterBytes(piece.text, size - (piece.end - utf8.encode(piece.text).length)))).join("");
+  view.during = [];
+  view.text += late;
+  view.placeholder = !view.text;
+  pre.textContent = view.text ? logText(view) : "No output yet.";
+  view.shown = pre.textContent.length;
   pre.scrollTop = pre.scrollHeight;
+}
+
+const utf8 = new TextEncoder();
+
+/** `text` without its first `skip` bytes (UTF-8): the part of a live piece the loaded tail does not have yet. */
+function afterBytes(text, skip) {
+  if (skip <= 0) return text;
+  const bytes = utf8.encode(text);
+  return skip >= bytes.length ? "" : new TextDecoder().decode(bytes.subarray(skip));
 }
 
 const logDownload = (runId, stream) => `/api/runs/${encodeURIComponent(runId)}/logs/${encodeURIComponent(stream)}?download=1`;
@@ -1821,8 +2145,14 @@ const runBadge = (run) => ((run.status === "error" || run.status === "failed") &
 const stepIcon = (s) => h("span", { class: `step-icon ${s}`, "aria-hidden": "true" }, s === "success" ? "✓" : ["failure", "error", "cancelled"].includes(s) ? "✕" : s === "running" ? "●" : "○");
 
 async function renderRun(main, id) {
-  const run = await act(() => api("GET", `/runs/${encodeURIComponent(id)}`));
-  if (!run) return main.append(h("div", { class: "panel" }, "Run not found."));
+  const gen = routeGen;
+  const before = state.runs[id];
+  const fetched = await act(() => api("GET", `/runs/${encodeURIComponent(id)}`));
+  if (stale(gen)) return;
+  if (!fetched) return main.append(h("div", { class: "panel" }, "Run not found."));
+  // A live event that came while the request was out is newer than the answer (its last state may be the final one).
+  const newer = state.runs[id] !== before ? state.runs[id] : null;
+  const run = newer ? { ...fetched, ...newer, logs: fetched.logs } : fetched;
   state.runs[run.id] = run;
   const repo = state.config.repos.find((r) => r.repo === run.repo);
   const pre = h("pre", { class: "log tall" });
@@ -1833,6 +2163,9 @@ async function renderRun(main, id) {
     if (view && view.el === pre) {
       view.errorsOnly = errorsOnly.checked;
       pre.textContent = view.text ? logText(view) : "No output yet.";
+      view.shown = pre.textContent.length;
+      // Drawn just now with the rest.
+      view.pending = "";
     }
   } });
   const select = (stream) => {
@@ -2676,7 +3009,8 @@ function renderRepo(main, name) {
       " discards them; Save keeps yours.");
     notice.hidden = false;
   };
-  main.addEventListener("focusout", () => setTimeout(() => {
+  // On the page's own container, so it goes with the page (focusout bubbles up to it).
+  container.addEventListener("focusout", () => setTimeout(() => {
     if (waiting && !editing() && live.config) {
       const next = waiting;
       waiting = null;
@@ -2685,6 +3019,7 @@ function renderRepo(main, name) {
     }
   }, 0));
   live.ai = () => { if (container.isConnected && !editing()) render(); };
+  live.unsaved = () => !!jsonError || !same(draft, original);
   live.status = () => {
     const el = document.getElementById("repo-webhooks");
     if (el) el.replaceChildren(webhooksBadge());
@@ -3517,11 +3852,20 @@ const DB_STATES = {
 function databasesSection() {
   const section = h("section", { class: "panel", id: "s-databases", "aria-labelledby": "db-h" });
   const MEMORY = [512, 1024, 2048, 4096, 8192];
+  // The fields of the last drawing, by server kind: a value changed there and not saved is drawn again.
+  let fields = new Map();
+  let nextFields = new Map();
   const card = (sv) => {
     const [stateText, stateCls] = DB_STATES[sv.state] || [sv.state, "idle"];
     const idle = h("input", { type: "number", min: "0", max: "1440", value: sv.idleMinutes, "aria-label": `Stop ${sv.label} after idle (minutes)` });
     const memory = h("select", { "aria-label": `Memory limit of ${sv.label}` },
       [...new Set([...MEMORY, sv.memoryMb])].sort((a, b) => a - b).map((m) => h("option", { value: m, selected: m === sv.memoryMb }, m >= 1024 ? `${m / 1024} GB` : `${m} MB`)));
+    const before = fields.get(sv.kind);
+    if (before) {
+      if (before.idle.value !== before.shown.idle) idle.value = before.idle.value;
+      if (before.memory.value !== before.shown.memory && [...memory.options].some((o) => o.value === before.memory.value)) memory.value = before.memory.value;
+    }
+    nextFields.set(sv.kind, { idle, memory, shown: { idle: String(sv.idleMinutes), memory: String(sv.memoryMb) } });
     const save = async (e) => {
       e.preventDefault();
       if (await act(() => api("PUT", "/settings", { databases: { [sv.kind]: { idleMinutes: Number(idle.value), memoryMb: Number(memory.value) } } }), "Saved")) await loadConfig();
@@ -3546,30 +3890,58 @@ function databasesSection() {
         h("label", {}, "Memory limit (its databases live in memory)", memory),
         h("div", { class: "row" }, h("button", { type: "submit" }, "Save"))));
   };
-  const render = (servers) => section.replaceChildren(
+  const render = (servers) => {
+    nextFields = new Map();
+    draw(servers);
+    fields = nextFields;
+  };
+  const draw = (servers) => section.replaceChildren(
     h("h2", { id: "db-h" }, "Databases"),
     h("p", { class: "muted small" }, "Database types a repository can ask for (Repository → Pipeline → Databases). ReviewBot makes a fresh database for each run, or each stage that wants its own, and drops it afterwards, so pull requests checked at the same time never share one. A server starts when a run first needs it, is downloaded on first use, and keeps its data in memory only."),
     servers.length ? h("div", { class: "providers" }, servers.map(card)) : h("div", { class: "empty" }, "Databases are not available in this ReviewBot."),
     h("p", { class: "muted small" }, "At start ReviewBot drops databases left behind by runs it did not finish (names starting with ", h("span", { class: "mono" }, "rb_"), ")."));
-  live.databases = render;
-  act(() => api("GET", "/databases")).then((servers) => { if (servers) render(servers); });
+  // While something in the section has the focus (a field being typed in, its Save button being
+  // clicked) the newest state waits; it is drawn once the focus leaves the section.
+  let waiting = null;
+  const update = (servers) => {
+    if (!section.isConnected) return;
+    if (section.contains(document.activeElement)) waiting = servers;
+    else render(servers);
+  };
+  section.addEventListener("focusout", (e) => {
+    if (!waiting || section.contains(e.relatedTarget)) return;
+    const servers = waiting;
+    waiting = null;
+    if (section.isConnected) render(servers);
+  });
+  live.databases = update;
+  act(() => api("GET", "/databases")).then((servers) => { if (servers) update(servers); });
   return section;
 }
 
 function aiSection() {
   const section = h("section", { class: "panel", id: "s-review", "aria-labelledby": "ai-h" });
-  const load = async () => {
+  const load = async (keep) => {
     const data = await act(() => api("GET", "/ai"));
     if (!data) return;
-    render(data);
+    render(data, keep);
   };
-  const after = async (promise, message) => {
+  /**
+   * What is typed in the section and not saved: a redraw (after any action here, or a change made
+   * elsewhere) puts it back into the new fields. `forget` drops what the action just saved.
+   */
+  let typed = () => ({ fields: {}, keys: {}, add: null });
+  const after = async (promise, message, forget = {}) => {
     if (await act(() => promise, message)) {
       await loadConfig();
-      await load();
+      const keep = typed();
+      if (forget.key) delete keep.keys[forget.key];
+      if (forget.add) keep.add = null;
+      await load(keep);
     }
   };
-  const render = (data) => {
+  const render = (data, keep = typed()) => {
+    const cards = [];
     const used = (id) => state.config.repos.flatMap((r) => r.stages.filter((st) => isReviewKind(st.kind) && st.provider === id).map((st) => `${r.repo.split("/").pop()} · ${st.name || st.id}`));
     const kinds = new Map(data.kinds.map((k) => [k.kind, k]));
     const card = (p) => {
@@ -3588,6 +3960,12 @@ function aiSection() {
         [...levels, ...(p.reasoning && !levels.includes(p.reasoning) ? [p.reasoning] : [])].map((l) => h("option", { value: l }, l)));
       reasoning.value = p.reasoning || "";
       const keyInput = h("input", { type: "password", autocomplete: "new-password", placeholder: p.key.set ? `set · …${p.key.hint}` : "not set", "aria-label": `API key for ${p.name}` });
+      // Back what was typed here before the redraw: changed fields, and a key not saved yet.
+      const inputs = { name, model, url, tokens, reasoning };
+      const shown = Object.fromEntries(Object.entries(inputs).map(([k, el]) => [k, el.value]));
+      for (const [k, value] of Object.entries((keep.fields[p.id] || {}))) if (k in inputs) inputs[k].value = value;
+      keyInput.value = keep.keys[p.id] || "";
+      cards.push({ id: p.id, inputs, shown, keyInput });
       const users = used(p.id);
       return h("div", { class: "provider" },
         h("div", { class: "provider-head" },
@@ -3616,7 +3994,7 @@ function aiSection() {
         h("form", { class: "key-row", onsubmit: (e) => {
           e.preventDefault();
           if (!keyInput.value.trim()) return toast("Enter the key first", true);
-          after(api("PUT", `/ai/providers/${p.id}/key`, { key: keyInput.value }), "Key saved");
+          after(api("PUT", `/ai/providers/${p.id}/key`, { key: keyInput.value }), "Key saved", { key: p.id });
         } },
           h("label", { class: "grow" }, `API key${kind.needsKey ? "" : " (optional)"}`, keyInput),
           h("button", { type: "submit" }, p.key.set ? "Replace key" : "Save key"),
@@ -3640,6 +4018,12 @@ function aiSection() {
       kindHint.textContent = k.description;
     };
     kindSelect.addEventListener("change", syncKind);
+    if (keep.add) {
+      if (kinds.has(keep.add.kind)) kindSelect.value = keep.add.kind;
+      newName.value = keep.add.name;
+      newModel.value = keep.add.model;
+      newUrl.value = keep.add.url;
+    }
     syncKind();
     const uniqueId = (base) => {
       let id = base;
@@ -3656,7 +4040,7 @@ function aiSection() {
         name: newName.value.trim() || k.label,
         model: newModel.value.trim() || k.defaultModel,
         baseUrl: newUrl.disabled ? "" : newUrl.value.trim(),
-      }), "Provider added");
+      }), "Provider added", { add: true });
     } },
       h("div", { class: "kicker" }, "Add a provider"),
       h("div", { class: "fields" },
@@ -3717,6 +4101,17 @@ function aiSection() {
       orderSection,
       h("div", { class: "providers" }, data.providers.map(card)),
       addForm);
+    typed = () => {
+      const fields = {};
+      const keys = {};
+      for (const c of cards) {
+        const changed = Object.entries(c.inputs).filter(([k, el]) => el.value !== c.shown[k]);
+        if (changed.length) fields[c.id] = Object.fromEntries(changed.map(([k, el]) => [k, el.value]));
+        if (c.keyInput.value) keys[c.id] = c.keyInput.value;
+      }
+      const add = newName.value || newModel.value || newUrl.value ? { kind: kindSelect.value, name: newName.value, model: newModel.value, url: newUrl.value } : null;
+      return { fields, keys, add };
+    };
   };
   live.ai = (data) => {
     if (section.isConnected && !(editing() && section.contains(document.activeElement))) render(data);
@@ -3743,9 +4138,11 @@ function trackSections(toc) {
 }
 
 async function renderSettings(main) {
+  const gen = routeGen;
+  const tokens = await act(() => api("GET", "/tokens")) || [];
+  if (stale(gen)) return;
   const s = state.config.settings;
   const draft = { ...s };
-  const tokens = await act(() => api("GET", "/tokens")) || [];
   // Every settings control, by key, so a change made elsewhere can be shown in place.
   const controls = [];
   const bind = (key, input, parse) => {
@@ -3767,7 +4164,10 @@ async function renderSettings(main) {
           h("td", { class: "muted small", title: t.lastUsedAt ? new Date(t.lastUsedAt).toLocaleString() : null }, t.lastUsedAt ? agoText(Date.parse(t.lastUsedAt)) : "never"),
           h("td", { class: "num" }, h("button", { class: "small danger", onclick: async () => {
             if (!(await askConfirm(`Revoke ${t.name}? Agents using it lose access.`, "Revoke token"))) return;
-            if (await act(() => api("DELETE", `/tokens/${t.id}`), "Revoked")) route();
+            if (!(await act(() => api("DELETE", `/tokens/${t.id}`), "Revoked"))) return;
+            // Only the table: unsaved settings and a token just created (shown once) stay.
+            const list = await act(() => api("GET", "/tokens"));
+            if (list) tokenTable.replaceChildren(tokenRows(list));
           } }, "Revoke")))))))
     : h("div", { class: "empty" }, "No tokens.");
   const tokenTable = h("div", {}, tokenRows(tokens));
@@ -3787,7 +4187,8 @@ async function renderSettings(main) {
       const result = await act(() => api("PUT", "/settings", changes), "Settings saved");
       if (!result) return;
       await loadConfig();
-      saved = { ...draft };
+      // Only what was sent is saved: a change made while the request was out stays unsaved.
+      Object.assign(saved, changes);
       refreshSave();
     } }, "Save settings"));
   let changedElsewhere = false;
@@ -3824,10 +4225,11 @@ async function renderSettings(main) {
     refreshSave();
   };
   live.tokens = (list) => tokenTable.replaceChildren(tokenRows(list));
+  live.unsaved = () => !saveSettings.hidden;
   const sections = [["s-queue", "Queue and merging"], ["s-review", "AI review"], ["s-databases", "Databases"], ["s-helper", "Work as a helper"], ["s-system", "System"], ["s-mcp", "MCP tokens"], ["s-password", "Admin password"]];
   const toc = h("nav", { class: "toc", "aria-label": "Settings sections" }, sections.map(([id, text], i) =>
     h("a", { href: "#/settings", "data-target": id, class: i === 0 ? "on" : null, onclick: (e) => { e.preventDefault(); document.getElementById(id).scrollIntoView({ behavior: "smooth", block: "start" }); } }, text)));
-  const copyButton = (text) => h("button", { class: "small", type: "button", onclick: () => act(() => navigator.clipboard.writeText(text), "Copied") }, "Copy");
+  const copyButton = (text) => h("button", { class: "small", type: "button", onclick: () => act(() => copyText(text), "Copied") }, "Copy");
   main.append(
     pageHead("Settings"),
     h("div", { class: "cols" },
@@ -4174,6 +4576,106 @@ const HELPER_STATE = { ready: ["Online", "ok"], busy: ["Busy", "running"], updat
 const gb = (mb) => `${Math.round((mb / 1024) * 10) / 10} GB`;
 const gbNum = (mb) => String(Math.round((mb / 1024) * 10) / 10);
 
+// ---------- today strip (Helpers page) ----------
+
+/** Merges spans (`[from, to]` pairs) into the time they cover, clipped to [a, b]. */
+function coveredMs(pairs, a, b) {
+  const list = pairs.map(([x, y]) => [Math.max(x, a), Math.min(y, b)]).filter(([x, y]) => y > x).sort((p, q) => p[0] - q[0]);
+  let total = 0;
+  let end = -Infinity;
+  for (const [x, y] of list) {
+    if (y <= end) continue;
+    total += y - Math.max(x, end);
+    end = y;
+  }
+  return total;
+}
+
+/**
+ * One computer's day in the browser's own time, as 96 cells of 15 minutes (GET /api/helpers/busy):
+ * per cell the share of its places its stages held (`level` 0–4), whether it was offline (a helper
+ * online less than half of the cell), unknown (before the run history or the online journal begins),
+ * still to come or now; and the day's totals: the time at least one place was busy, the share of
+ * its places over the time it was online, its stages.
+ */
+function busyDay(spans, { capacity, online, knownFrom, now }) {
+  const today = new Date(now);
+  const at = (k) => new Date(today.getFullYear(), today.getMonth(), today.getDate(), 0, k * 15).getTime();
+  const dayStart = at(0);
+  const held = spans.map((x) => [x.from, x.to ?? now, x.stage]);
+  const onlinePairs = online ? online.map((x) => [x.from, x.to ?? now]) : null;
+  const cells = [];
+  let placeMs = 0;
+  let openMs = 0;
+  for (let k = 0; k < 96; k++) {
+    const a = at(k);
+    const b = at(k + 1);
+    const cell = { from: a, to: b, level: 0, share: 0, stages: 0, kind: "" };
+    cells.push(cell);
+    if (a >= now) {
+      cell.kind = "future";
+      continue;
+    }
+    const end = Math.min(b, now);
+    if (end <= knownFrom) {
+      cell.kind = "unknown";
+      continue;
+    }
+    const from = Math.max(a, knownFrom);
+    const up = onlinePairs ? coveredMs(onlinePairs, from, end) : end - from;
+    if (onlinePairs && up < (end - from) / 2) cell.kind = "offline";
+    let sum = 0;
+    const stages = new Set();
+    for (const [x, y, stage] of held) {
+      const o = Math.min(y, end) - Math.max(x, from);
+      if (o <= 0) continue;
+      sum += o;
+      stages.add(stage);
+    }
+    cell.stages = stages.size;
+    cell.share = end > from ? Math.min(1, sum / ((end - from) * capacity)) : 0;
+    cell.level = cell.share <= 0 ? 0 : Math.min(4, 1 + Math.floor(cell.share * 4));
+    placeMs += sum;
+    openMs += up;
+    if (a <= now && now < b) cell.kind = "now";
+  }
+  const known = Math.max(dayStart, knownFrom);
+  const busyMs = coveredMs(held, known, now);
+  const stages = new Set(held.filter(([x, y]) => y > known && x < now).map((x) => x[2])).size;
+  return { cells, busyMs, share: openMs ? Math.min(1, placeMs / (openMs * capacity)) : 0, stages };
+}
+
+const hoursText = (ms) => { const m = Math.round(ms / 60_000); return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m`; };
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/** The Today column: the strip, its hours and the day's totals. `places`: "4" or "~4" (estimated). */
+function todayStrip(day, places) {
+  const cells = day.cells.map((c) => {
+    const when = `${hhmm(c.from)}–${hhmm(c.to)}`;
+    const title = c.kind === "future" ? `${when} · later today`
+      : c.kind === "unknown" ? `${when} · not in the history`
+      : c.kind === "offline" ? `${when} · offline${c.stages ? ` · ${plural(c.stages, "stage")}` : ""}`
+      : `${when} · ${Math.round(c.share * 100)}% of ${places} place${places === "1" ? "" : "s"} busy · ${plural(c.stages, "stage")}${c.kind === "now" ? " · now" : ""}`;
+    return h("span", { class: `busy-cell l${c.level}${c.kind ? ` ${c.kind}` : ""}`, title });
+  });
+  return h("div", { class: "busy-today" },
+    h("div", { class: "busy-strip", role: "img", "aria-label": `Today: busy ${hoursText(day.busyMs)}, ${Math.round(day.share * 100)}% of its places, ${plural(day.stages, "stage")}` }, cells),
+    h("div", { class: "busy-hours", "aria-hidden": "true" }, ["00", "06", "12", "18"].map((t) => h("span", {}, t))),
+    h("div", { class: "busy-sum" }, `busy ${hoursText(day.busyMs)} · ${Math.round(day.share * 100)}% of its places · ${plural(day.stages, "stage")}`));
+}
+
+function busyLegend(unknown) {
+  const swatch = (cls) => h("span", { class: `busy-cell ${cls}` });
+  return h("div", { class: "busy-legend" },
+    h("span", {}, "15 minutes a cell, brighter = more of its places busy:"),
+    h("span", { class: "busy-scale" }, [0, 1, 2, 3, 4].map((l) => swatch(`l${l}`))),
+    h("span", {}, "idle → full"),
+    h("span", { class: "busy-key" }, swatch("offline"), "offline"),
+    unknown ? h("span", { class: "busy-key" }, swatch("unknown"), "not in the history") : null,
+    h("span", { class: "busy-key" }, swatch("now"), "now"),
+    h("span", { class: "muted" }, "hover a cell: the time, the places busy and its stages"));
+}
+
 /** "6 of 16 cores · 10 of 12 GB": what a container has of what its computer has. */
 function limitsText(cores, hostCpus, memoryMb, hostMemoryMb) {
   const c = hostCpus && hostCpus !== cores ? `${coresText(cores)} of ${hostCpus} cores` : `${coresText(cores)} cores`;
@@ -4272,6 +4774,8 @@ function resourcesDialog(t, save) {
 async function renderHelpers(main) {
   let data = await act(() => api("GET", "/helpers"));
   let config = await act(() => api("GET", "/config"));
+  // The Today column (GET /api/helpers/busy); without it the column shows a dash.
+  let busy = await api("GET", "/helpers/busy").catch(() => null);
   if (!data || !config || currentPage() !== "helpers") return;
   const notice = h("div", { class: "stack" });
   const tiles = h("section", { class: "tiles", "aria-label": "Helpers at a glance" });
@@ -4300,6 +4804,24 @@ async function renderHelpers(main) {
       memInput.placeholder = "auto";
       memInput.title = `Empty: 85% of the container's memory, now ${gb(data.here.budgetMb)}`;
     }
+  }
+
+  /** The Today column of a row: `id` a helper's, or null for this computer. */
+  let anyUnknown = false;
+  function todayCell(id) {
+    const blank = h("td", { class: "today" }, h("span", { class: "muted" }, "—"));
+    if (!busy) return blank;
+    const now = Date.now();
+    if (id === null) {
+      const day = busyDay(busy.here.spans, { capacity: busy.here.capacity, online: null, knownFrom: busy.historyFrom ?? 0, now });
+      anyUnknown ||= day.cells.some((c) => c.kind === "unknown");
+      return h("td", { class: "today", title: busy.here.estimated ? `Its places: no count is set, so the most stages it ran at once lately (${busy.here.capacity})` : undefined }, todayStrip(day, `${busy.here.estimated ? "~" : ""}${busy.here.capacity}`));
+    }
+    const x = busy.helpers.find((b) => b.id === id);
+    if (!x) return blank;
+    const day = busyDay(x.spans, { capacity: x.capacity, online: x.online, knownFrom: Math.max(busy.historyFrom ?? 0, busy.onlineFrom), now });
+    anyUnknown ||= day.cells.some((c) => c.kind === "unknown");
+    return h("td", { class: "today" }, todayStrip(day, String(x.capacity)));
   }
 
   function row(x) {
@@ -4334,6 +4856,7 @@ async function renderHelpers(main) {
       h("td", {}, h("strong", {}, x.name), x.external ? [" ", chip("external")] : null, h("div", { class: "muted small" }, x.info.system || "—")),
       h("td", {}, badge(stateText, stateCls),
         h("div", { class: "muted small" }, x.connection === "online" ? (x.state === "updating" ? x.update || "switching to this ReviewBot's version" : "") : x.connection === "never" ? "not connected yet" : ["last report ", agoText(Date.parse(x.lastSeenAt))])),
+      todayCell(x.id),
       h("td", {}, versionCell),
       h("td", { title: "Time there compared with here, learned from the stages it ran" }, x.speed ? (x.speed > 1.05 ? `${x.speed}× slower` : x.speed < 0.95 ? `${Math.round((1 / x.speed) * 10) / 10}× faster` : "as fast") : h("span", { class: "muted" }, "not measured"), h("div", { class: "muted small" }, `${x.capacity} at once`)),
       h("td", {}, limits, pending.length ? h("div", { class: "muted small" }, `applying: ${pending.join(", ")}`) : null),
@@ -4385,6 +4908,7 @@ async function renderHelpers(main) {
       h("td", {}, h("strong", {}, "This computer"), h("div", { class: "muted small" }, `${here.hostCpus} cores, ${gb(here.hostMemoryMb)}`)),
       h("td", {}, running ? badge(`${running} stage${running === 1 ? "" : "s"}`, "running") : badge("Idle", "ok"),
         h("div", { class: "muted small" }, here.coresInUse ? `${coresText(here.coresInUse)} cores busy` : "")),
+      todayCell(null),
       h("td", {}, h("span", { class: "mono" }, data.version || "—")),
       h("td", { title: "The speed of the helpers is measured against this computer" }, "as fast", h("div", { class: "muted small" }, here.maxParallelStages ? `${here.maxParallelStages} at once` : "auto at once")),
       h("td", {}, h("button", { type: "button", class: "link mono", title: "Change its cores, memory and stages at once", onclick: hereResources }, limitsText(here.cores, here.hostCpus, here.memoryMb, here.hostMemoryMb)), problem),
@@ -4422,11 +4946,13 @@ async function renderHelpers(main) {
     notice.replaceChildren(...callouts);
     notice.hidden = !callouts.length;
 
+    anyUnknown = false;
     // replaceChildren, unlike h(), would show a null as the text "null".
     tableBody.replaceChildren(...[
       h("div", { class: "table-wrap" }, h("table", { class: "helpers-table" },
-        h("thead", {}, h("tr", {}, ["Computer", "State", "Version", "Speed", "Limits", "Seen from", ""].map((t, i) => h("th", {}, i === 6 ? h("span", { class: "sr-only" }, "Actions") : t)))),
+        h("thead", {}, h("tr", {}, ["Computer", "State", "Today", "Version", "Speed", "Limits", "Seen from", ""].map((t, i) => h("th", i === 2 ? { class: "today" } : {}, i === 7 ? h("span", { class: "sr-only" }, "Actions") : t)))),
         h("tbody", {}, data.here.cores ? hereRow() : null, data.helpers.map(row)))),
+      busy ? busyLegend(anyUnknown) : null,
       data.helpers.length ? null : h("div", { class: "empty" }, "No helper yet. Add helper pairs another computer: it then runs some of the stages of a run, when that finishes sooner than here."),
     ].filter(Boolean));
     fillSettings();
@@ -4438,9 +4964,24 @@ async function renderHelpers(main) {
     state.config = next;
     fillSettings();
   };
+  // The Today column: again as stages start and end (at most every 20 s) and each minute for the clock.
+  let busyAt = Date.now();
+  const refreshBusy = async (force) => {
+    if (!force && Date.now() - busyAt < 20_000) return false;
+    busyAt = Date.now();
+    const next = await api("GET", "/helpers/busy").catch(() => null);
+    if (next) busy = next;
+    return !!next;
+  };
+  // Bound to this render, not to the page name: leaving and coming back within the minute renders
+  // the page anew, and this render's table is then no longer in the document.
+  const busyTimer = setInterval(async () => {
+    if (!tableBody.isConnected) return clearInterval(busyTimer);
+    if (await refreshBusy(true) && tableBody.isConnected) show(data);
+  }, 60_000);
   // The room of this machine changes as stages start and end.
   live.status = debounced(async () => {
-    const next = await api("GET", "/helpers").catch(() => null);
+    const [next] = await Promise.all([api("GET", "/helpers").catch(() => null), refreshBusy(false)]);
     if (next && currentPage() === "helpers") show(next);
   }, 500);
 
@@ -4466,7 +5007,7 @@ function codeBlock(command) {
   if (/<[^>]+>/.test(command)) return h("pre", { class: "code-block" }, command);
   return h("div", { class: "code-copy" },
     h("pre", { class: "code-block" }, command),
-    h("button", { type: "button", "aria-label": "Copy the command", onclick: () => act(() => navigator.clipboard.writeText(command), "Command copied") }, "Copy"));
+    h("button", { type: "button", "aria-label": "Copy the command", onclick: () => act(() => copyText(command), "Command copied") }, "Copy"));
 }
 
 /** Which computer a step is for: "this" (the one this page is on) or "helper". */
@@ -4643,7 +5184,7 @@ function addHelperDialog(current, onChange) {
           h("div", { class: "muted small" }, ["Helper key · works once · ", left]),
           h("div", { class: "code mono helper-key" }, code.key),
           h("div", { class: "muted small" }, ["Carries this computer's address (", server.replace(/^https:\/\//, ""), "), its certificate and a one-time code: the helper talks only to this ReviewBot."])),
-        h("button", { type: "button", class: "primary", onclick: () => act(() => navigator.clipboard.writeText(code.key), "Helper key copied") }, "Copy key")),
+        h("button", { type: "button", class: "primary", onclick: () => act(() => copyText(code.key), "Helper key copied") }, "Copy key")),
       h("p", { class: "small" }, "Then, on the helper computer — pick what it has:"),
       tabs,
       tabBody,
@@ -4713,15 +5254,271 @@ async function leaveHelperModeAsk() {
   if (await act(() => api("DELETE", "/helper-mode"))) afterModeSwitch("Leaving helper mode…");
 }
 
+// ---------- helper mode: its places and its last days ----------
+
+/** The places of this helper, in order: the stages running here, those the main computer is packing, then the free ones. */
+function helperPlaces(m) {
+  const running = [...(m.running || [])].sort((x, y) => x.startedAt - y.startedAt).map((r) => ({ kind: "running", ...r }));
+  const coming = (m.coming || []).map((c) => ({ kind: "reserved", ...c }));
+  const busy = [...running, ...coming];
+  const free = Math.max(0, (m.capacity || 0) - busy.length);
+  return [...busy, ...Array.from({ length: free }, () => ({ kind: "free" }))];
+}
+
+const placePip = (kind) => h("span", { class: `place-pip ${kind}`, "aria-hidden": "true" });
+
+/** The Places tile: how many of its places are taken, a square each (running, reserved, free). */
+function placesTile(m) {
+  const places = helperPlaces(m);
+  const running = places.filter((p) => p.kind === "running").length;
+  const reserved = places.filter((p) => p.kind === "reserved").length;
+  const free = places.filter((p) => p.kind === "free").length;
+  return h("div", { class: "tile" },
+    h("div", { class: "kicker" }, "Places"),
+    h("div", { class: "places-line" },
+      h("span", { class: "value" }, `${running + reserved} of ${m.capacity}`),
+      h("span", { class: "place-pips" }, places.map((p) => placePip(p.kind)))),
+    h("div", { class: "note" },
+      h("span", { class: "run-text" }, `${running} running`), " · ",
+      h("span", { class: "helper-text" }, `${reserved} reserved`), " · ",
+      `${free} free`));
+}
+
+/** One row per place: what holds it, and since when. */
+function placesPanel(m) {
+  const places = helperPlaces(m);
+  return h("section", { class: "panel", "aria-labelledby": "helper-places-h" },
+    h("div", { class: "row panel-head" },
+      h("h2", { id: "helper-places-h" }, "Places"),
+      h("span", { class: "muted small grow" }, `${m.capacity} at once on this computer`)),
+    h("div", { class: "places-list" }, places.map((p, i) =>
+      h("div", { class: "places-row" },
+        h("span", { class: "place-num" }, placePip(p.kind), h("span", { class: "muted small" }, String(i + 1))),
+        p.kind === "free" ? h("span", { class: "muted" }, "free") : h("span", { class: "place-what" }, `${p.repo} #${p.number} · ${p.stage}`),
+        p.kind === "running" ? h("span", { class: "run-text small" }, "running")
+          : p.kind === "reserved" ? h("span", { class: "helper-text small" }, `reserved: main computer packs ${p.packing === "node_modules" ? "node_modules" : "the workspace"}`)
+          : h("span", {}),
+        p.kind === "free" ? h("span", {}) : h("span", { class: "muted small place-time" }, durationText(p.startedAt))))),
+    places.some((p) => p.kind === "reserved")
+      ? h("p", { class: "muted small" }, "Reserved: the main computer chose this helper and is packing the files; the stage starts here when they arrive.")
+      : null);
+}
+
+/** 15 minutes a cell, 96 a day. */
+const HELPER_CELL_MIN = 15;
+const HELPER_DAYS = 7;
+/** Stages listed under the days before "show all". */
+const HELPER_LIST = 7;
+const HELPER_OUTCOMES = {
+  passed: ["passed", "ok-text"],
+  failed: ["failed", "fail-text"],
+  dropped: ["dropped: ran again on the main computer", "warn-text"],
+  cancelled: ["cancelled", "muted"],
+  running: ["running", "run-text"],
+};
+const hhmm = (t) => {
+  const d = new Date(t);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+};
+const minutesText = (ms) => {
+  const m = Math.round(ms / 60_000);
+  if (m < 1) return "<1 min";
+  return m < 60 ? `${m} min` : `${Math.floor(m / 60)}h ${m % 60}m`;
+};
+const busyText = (ms) => {
+  const m = Math.round(ms / 60_000);
+  return m < 60 ? `${m}m` : `${Math.floor(m / 60)}h ${m % 60}m`;
+};
+
+/** How long [from, to) overlaps the intervals (each {from, to}), with the overlaps added up. */
+const overlapSum = (list, from, to) => list.reduce((sum, x) => sum + Math.max(0, Math.min(to, x.to) - Math.max(from, x.from)), 0);
+/** How long [from, to) is covered by at least one of the intervals. */
+function coverage(list, from, to) {
+  const parts = list.map((x) => [Math.max(from, x.from), Math.min(to, x.to)]).filter(([a, b]) => b > a).sort((x, y) => x[0] - y[0]);
+  let total = 0;
+  let end = -Infinity;
+  for (const [a, b] of parts) {
+    if (b <= end) continue;
+    total += b - Math.max(a, end);
+    end = b;
+  }
+  return total;
+}
+
+/**
+ * The helper's last days in the browser's own days: per day 96 cells of 15 minutes with the share of
+ * its places busy (offline where it was not in touch with the main computer), the day's totals and its
+ * stages. `act`: GET /helper-mode/activity, its times already in this browser's clock; `running`: the
+ * stages running now.
+ */
+function helperDays(act, running, now) {
+  const cap = Math.max(1, act.capacity || 1);
+  const stages = [
+    ...act.stages.map((e) => ({ ...e, from: e.startedAt, to: e.endedAt })),
+    ...running.map((r) => ({ repo: r.repo, number: r.number, stage: r.stage, startedAt: r.startedAt, endedAt: now, outcome: "running", from: r.startedAt, to: now })),
+  ];
+  // In touch until now while the last report is recent; a running stage counts as in touch too.
+  const online = act.online.map((o) => ({ from: o.from, to: o.to }));
+  const last = online[online.length - 1];
+  if (last && now - last.to <= 60_000) last.to = now;
+  const days = [];
+  const today = new Date(now);
+  for (let i = 0; i < HELPER_DAYS; i++) {
+    const y = today.getFullYear();
+    const mo = today.getMonth();
+    const d = today.getDate() - i;
+    const dayStart = new Date(y, mo, d).getTime();
+    const dayEnd = new Date(y, mo, d + 1).getTime();
+    const cells = [];
+    for (let k = 0; k < 96; k++) {
+      const a = new Date(y, mo, d, 0, k * HELPER_CELL_MIN).getTime();
+      const b = new Date(y, mo, d, 0, (k + 1) * HELPER_CELL_MIN).getTime();
+      const when = `${hhmm(a)}–${hhmm(b)}`;
+      if (a > now) {
+        cells.push({ cls: "future", title: `${when} · later today` });
+        continue;
+      }
+      const end = Math.min(b, now);
+      const used = overlapSum(stages, a, end);
+      const count = stages.filter((x) => x.from < b && x.to > a).length;
+      const inTouch = Math.max(coverage(online, a, end), coverage(stages, a, end));
+      const isNow = now >= a && now < b;
+      if (!inTouch && !isNow) {
+        cells.push({ cls: "offline", title: `${when} · offline` });
+        continue;
+      }
+      const share = inTouch ? Math.min(1, used / (cap * inTouch)) : 0;
+      const level = share <= 0 ? 0 : Math.min(4, 1 + Math.floor(share * 4));
+      cells.push({
+        cls: isNow ? "now" : `l${level}`,
+        title: `${when} · ${Math.round(share * 100)}% of ${cap} place${cap === 1 ? "" : "s"} busy · ${count} stage${count === 1 ? "" : "s"}${isNow ? " · now" : ""}`,
+      });
+    }
+    const until = Math.min(dayEnd, now);
+    const inTouch = Math.max(coverage([...online, ...stages], dayStart, until), 0);
+    const list = stages.filter((x) => x.startedAt >= dayStart && x.startedAt < dayEnd).sort((x, y) => y.startedAt - x.startedAt);
+    days.push({
+      date: new Date(dayStart),
+      cells,
+      busy: coverage(stages, dayStart, until),
+      pct: inTouch ? Math.round((overlapSum(stages, dayStart, until) / (cap * inTouch)) * 100) : 0,
+      stages: list,
+      failed: list.filter((x) => x.outcome === "failed").length,
+      dropped: list.filter((x) => x.outcome === "dropped").length,
+    });
+  }
+  return days;
+}
+
+/**
+ * The Activity panel: a row a day (today on top), a click picks the day whose stages are listed below.
+ * It keeps its own element across the Overview's redraws, so a cell's tooltip and the focus stay put;
+ * it draws again when its record comes, a stage starts or ends here, or a day is picked.
+ */
+function helperActivityPanel() {
+  const el = h("section", { class: "panel", "aria-labelledby": "helper-activity-h" });
+  const panel = { el, loadedAt: 0, act: null, running: [], pick: 0, all: false, sig: "" };
+  const draw = () => {
+    const act = panel.act;
+    const focused = el.contains(document.activeElement) ? document.activeElement.dataset.focus : null;
+    const head = h("div", { class: "row panel-head" },
+      h("h2", { id: "helper-activity-h" }, "Activity"),
+      h("span", { class: "muted small grow" }, "a row a day, today on top · click a day for its stages"));
+    if (!act) {
+      el.replaceChildren(head, h("div", { class: "empty" }, panel.loadedAt ? "This helper's record could not be read." : "Loading…"));
+      return;
+    }
+    const now = Date.now();
+    const days = helperDays(act, panel.running, now);
+    const day = days[panel.pick] || days[0];
+    const shown = panel.all ? day.stages : day.stages.slice(0, HELPER_LIST);
+    const dayName = (d, i) => (i === 0 ? "Today" : d.toLocaleDateString("en-US", { weekday: "short", day: "numeric" }));
+    el.replaceChildren(
+      head,
+      h("div", { class: "hdays" },
+        days.map((d, i) => h("button", {
+          type: "button",
+          class: "hday",
+          "aria-pressed": i === panel.pick ? "true" : "false",
+          "aria-label": `${i === 0 ? "Today" : d.date.toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" })}: busy ${busyText(d.busy)}, ${d.stages.length} stage${d.stages.length === 1 ? "" : "s"}`,
+          "data-focus": `day${i}`,
+          onclick: () => {
+            panel.pick = i;
+            panel.all = false;
+            draw();
+          },
+        },
+        h("span", { class: `hday-name${i === 0 ? " today" : ""}` }, dayName(d.date, i)),
+        h("span", { class: "hday-cells", "aria-hidden": "true" }, d.cells.map((c) => h("span", { class: `hcell ${c.cls}`, title: c.title }))),
+        h("span", { class: "hday-sum" }, `${busyText(d.busy)} · ${d.stages.length} stage${d.stages.length === 1 ? "" : "s"}`))),
+        h("div", { class: "hday-axis", "aria-hidden": "true" },
+          h("span", { class: "hday-name" }),
+          h("span", { class: "hday-hours mono" }, ["00", "03", "06", "09", "12", "15", "18", "21"].map((t) => h("span", {}, t))),
+          h("span", { class: "hday-sum" }))),
+      h("div", { class: "activity-legend" },
+        h("span", {}, "15 minutes a cell, brighter = more places busy:"),
+        h("span", { class: "hlegend" }, [0, 1, 2, 3, 4].map((l) => h("span", { class: `hcell l${l}` }))),
+        h("span", {}, "idle → full"),
+        h("span", { class: "activity-key" }, h("span", { class: "hcell offline hkey" }), "offline"),
+        h("span", { class: "activity-key" }, h("span", { class: "hcell now hkey" }), "now")),
+      h("div", { class: "hstages" },
+        h("div", { class: "hstages-head" },
+          h("h3", {}, panel.pick === 0 ? "Stages today" : `Stages on ${day.date.toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" })}`),
+          h("span", { class: "muted small" }, `busy ${busyText(day.busy)} · ${day.pct}% of its places · ${day.stages.length} stage${day.stages.length === 1 ? "" : "s"} · ${day.failed} failed · ${day.dropped} dropped`)),
+        shown.length
+          ? shown.map((x) => {
+              const [word, cls] = HELPER_OUTCOMES[x.outcome] || [x.outcome, "muted"];
+              return h("div", { class: "hstage" },
+                h("span", { class: "hstage-when mono" }, `${hhmm(x.startedAt)}–${x.outcome === "running" ? "now" : hhmm(x.endedAt)}`),
+                h("span", { class: "hstage-what", title: x.repo }, `${x.repo.split("/").pop()} #${x.number} · ${x.stage}`),
+                h("span", { class: "hstage-took muted" }, minutesText(x.endedAt - x.startedAt)),
+                h("span", { class: `hstage-out ${cls}` }, word));
+            })
+          : h("div", { class: "empty" }, panel.pick === 0 ? "No stages here today yet." : "No stages here that day."),
+        day.stages.length > HELPER_LIST
+          ? h("div", { class: "hstages-more muted small" },
+              panel.all ? "" : `and ${day.stages.length - HELPER_LIST} more that day · `,
+              h("button", { type: "button", class: "link", "data-focus": "all", onclick: () => { panel.all = !panel.all; draw(); } }, panel.all ? "show fewer" : "show all"))
+          : null));
+    if (focused) el.querySelector(`[data-focus="${focused}"]`)?.focus();
+  };
+  panel.load = async () => {
+    panel.loadedAt = Date.now();
+    const data = await api("GET", "/helper-mode/activity").catch(() => null);
+    if (data && Array.isArray(data.stages)) {
+      // Its times in this browser's clock (the helper's clock may differ a little).
+      const shift = Date.now() - data.now;
+      panel.act = {
+        capacity: data.capacity,
+        stages: data.stages.map((e) => ({ ...e, startedAt: e.startedAt + shift, endedAt: e.endedAt + shift })),
+        online: data.online.map((o) => ({ from: o.from + shift, to: o.to + shift })),
+      };
+    }
+    draw();
+  };
+  panel.live = (m) => {
+    panel.running = m.running || [];
+    const sig = panel.running.map((r) => `${r.repo}#${r.number}:${r.stage}:${r.startedAt}`).join("|");
+    if (sig === panel.sig) return;
+    panel.sig = sig;
+    // A stage ended here: the record has it now.
+    if (panel.act) void panel.load();
+    else draw();
+  };
+  draw();
+  return panel;
+}
+
 /** The Overview of a ReviewBot in helper mode. */
 function renderHelperOverview(main) {
   const body = h("div", { class: "stack" });
   main.append(pageHead("Overview", "This computer works as a helper"), body);
   const tile = (kicker, value, note) => h("div", { class: "tile" }, h("div", { class: "kicker" }, kicker), h("div", { class: "value" }, value), h("div", { class: "note" }, note));
+  const activity = helperActivityPanel();
   const draw = (m) => {
+    activity.live(m);
     const stateText = m.paused ? "Paused" : HELPER_MODE_STATE[m.state] || m.state;
     const mainHost = (() => { try { return new URL(m.server).hostname.replace(/^\[|\]$/g, ""); } catch { return ""; } })();
-    const coming = m.coming || [];
     body.replaceChildren(
       h("section", { class: `callout ${m.paired && !m.error ? "good" : "warn"} helper-banner` },
         dot(m.paired && !m.error ? "ok" : "running"),
@@ -4732,26 +5529,18 @@ function renderHelperOverview(main) {
         h("button", { type: "button", onclick: leaveHelperModeAsk }, "Stop being a helper")),
       h("section", { class: "tiles", "aria-label": "The helper at a glance" },
         tile("State", stateText, m.state === "updating" ? `switching to ${m.wanted}` : m.paused ? "paused on the main computer" : `version ${m.version}`),
-        tile("Running here", `${m.running.length} stage${m.running.length === 1 ? "" : "s"}`, coming.length ? h("span", { class: "helper-text" }, `${coming.length} on ${coming.length === 1 ? "its" : "their"} way · room for ${m.capacity}`) : `room for ${m.capacity} at once`),
+        placesTile(m),
         tile("Main computer", mainHost || "—", m.paired ? "joined" : "not joined yet")),
-      coming.length ? h("section", { class: "panel", "aria-labelledby": "helper-coming-h" },
-        h("h2", { id: "helper-coming-h" }, "On their way"),
-        h("div", { class: "stack-tight" }, coming.map((c) => h("div", { class: "row" },
-          h("span", { class: "coming-mark", "aria-hidden": "true" }),
-          h("span", { class: "grow" }, `${c.repo} #${c.number} · ${c.stage}`),
-          h("span", { class: "helper-text small" }, `the main computer packs ${c.packing === "node_modules" ? "node_modules" : "the workspace"}`),
-          h("span", { class: "muted small" }, durationText(c.startedAt))))),
-        h("p", { class: "muted small" }, "The main computer chose this helper for them and is packing their files; they start here when those arrive.")) : "",
-      h("section", { class: "panel", "aria-labelledby": "helper-running-h" },
-        h("h2", { id: "helper-running-h" }, "Now running here"),
-        m.running.length
-          ? h("div", { class: "stack-tight" }, m.running.map((r) => h("div", { class: "row" }, h("span", { class: "grow" }, `${r.repo} #${r.number} · ${r.stage}`), h("span", { class: "muted small" }, durationText(r.startedAt)))))
-          : h("div", { class: "empty" }, "Nothing right now: stages come when the main ReviewBot finds a helper finishes them sooner.")),
+      placesPanel(m),
+      activity.el,
       h("p", { class: "muted small" }, "Runs, Repositories and Helpers are hidden while this computer is a helper; its own settings and repositories are kept for when it stops."));
   };
   draw(state.helperMode);
+  void activity.load();
   const timer = setInterval(async () => {
     if (!body.isConnected) return clearInterval(timer);
+    // The record of the last days: every half minute (the running stages come with every answer).
+    if (Date.now() - activity.loadedAt >= 30_000) void activity.load();
     const m = await api("GET", "/helper-mode").catch(() => null);
     if (!m || !body.isConnected) return;
     state.helperMode = m;

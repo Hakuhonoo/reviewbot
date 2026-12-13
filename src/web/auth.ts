@@ -7,6 +7,23 @@ const scrypt = (password: string, salt: Buffer, keylen: number, options: ScryptO
 
 export const DEFAULT_PASSWORD = "admin";
 const SCRYPT = { N: 1 << 15, r: 8, p: 1, maxmem: 128 * 1024 * 1024 };
+/** scrypt runs at most this many at once (each takes 32 MB and a libuv thread that DNS lookups also need); the rest wait. */
+const SCRYPT_PARALLEL = 2;
+let scryptRunning = 0;
+const scryptWaiting: (() => void)[] = [];
+
+async function limitedScrypt(password: string, salt: Buffer, keylen: number, options: ScryptOptions): Promise<Buffer> {
+  if (scryptRunning >= SCRYPT_PARALLEL) await new Promise<void>((resolve) => scryptWaiting.push(resolve));
+  else scryptRunning++;
+  try {
+    return await scrypt(password, salt, keylen, options);
+  } finally {
+    // Hand the slot to the next waiting call, or free it.
+    const next = scryptWaiting.shift();
+    if (next) next();
+    else scryptRunning--;
+  }
+}
 const KEY_LENGTH = 64;
 
 type PasswordFile = { scheme: "scrypt"; N: number; r: number; p: number; salt: string; hash: string; changedAt: string };
@@ -35,7 +52,7 @@ export class PasswordStore {
   async verify(password: string): Promise<boolean> {
     const stored = readJson<PasswordFile>(this.file);
     if (!stored) return safeEqual(Buffer.from(password), Buffer.from(DEFAULT_PASSWORD));
-    const key = await scrypt(password, Buffer.from(stored.salt, "base64"), KEY_LENGTH, { N: stored.N, r: stored.r, p: stored.p, maxmem: SCRYPT.maxmem });
+    const key = await limitedScrypt(password, Buffer.from(stored.salt, "base64"), KEY_LENGTH, { N: stored.N, r: stored.r, p: stored.p, maxmem: SCRYPT.maxmem });
     return safeEqual(key, Buffer.from(stored.hash, "base64"));
   }
 
@@ -43,7 +60,7 @@ export class PasswordStore {
     if (password.length < 8) throw new Error("The password needs at least 8 characters");
     if (password === DEFAULT_PASSWORD) throw new Error("Choose another password than the default");
     const salt = randomBytes(16);
-    const key = await scrypt(password, salt, KEY_LENGTH, SCRYPT);
+    const key = await limitedScrypt(password, salt, KEY_LENGTH, SCRYPT);
     const record: PasswordFile = { scheme: "scrypt", N: SCRYPT.N, r: SCRYPT.r, p: SCRYPT.p, salt: salt.toString("base64"), hash: key.toString("base64"), changedAt: new Date().toISOString() };
     writeFileAtomic(this.file, JSON.stringify(record, null, 2));
   }
@@ -113,6 +130,13 @@ export class Sessions {
     return true;
   }
 
+  /** Whether the session is still alive, without counting this as use: an open page's live stream asks this, so it does not keep the session from going idle. */
+  check(id: string | undefined): boolean {
+    if (!id) return false;
+    const session = this.sessions.get(sessionKey(id));
+    return !!session && this.alive(session, this.now());
+  }
+
   destroy(id: string | undefined): void {
     if (id && this.sessions.delete(sessionKey(id))) this.save();
   }
@@ -160,13 +184,20 @@ export class Sessions {
   }
 }
 
+/** How long a client refused only for attempts still being checked is told to wait. */
+const IN_FLIGHT_RETRY_MS = 1000;
+
 /**
  * Failed logins per client: after `max` failures within the window, further attempts are refused
  * until the oldest failure leaves the window. A global cap stops guessing spread over many addresses.
+ * Attempts still being checked count as failures until they end (`begin` … `end`), so sending many at
+ * once gets no more guesses than sending them one by one.
  */
 export class LoginLimiter {
   private readonly failures = new Map<string, number[]>();
   private global: number[] = [];
+  private readonly inFlight = new Map<string, number>();
+  private globalInFlight = 0;
 
   constructor(
     private readonly max = 5,
@@ -178,9 +209,32 @@ export class LoginLimiter {
   retryAfter(client: string, now = Date.now()): number {
     const recent = this.prune(client, now);
     this.global = this.global.filter((t) => now - t < this.windowMs);
-    if (this.global.length >= this.globalMax) return this.global[0] + this.windowMs - now;
-    if (recent.length >= this.max) return recent[0] + this.windowMs - now;
+    const pending = this.inFlight.get(client) ?? 0;
+    if (this.global.length + this.globalInFlight >= this.globalMax) return this.global.length >= this.globalMax ? this.global[0] + this.windowMs - now : IN_FLIGHT_RETRY_MS;
+    if (recent.length + pending >= this.max) return recent.length >= this.max ? recent[0] + this.windowMs - now : IN_FLIGHT_RETRY_MS;
     return 0;
+  }
+
+  /**
+   * Starts an attempt before anything is awaited: 0 and the attempt is counted until `end`, or the
+   * milliseconds to wait and nothing is counted.
+   */
+  begin(client: string, now = Date.now()): number {
+    const wait = this.retryAfter(client, now);
+    if (wait > 0) return wait;
+    this.inFlight.set(client, (this.inFlight.get(client) ?? 0) + 1);
+    this.globalInFlight++;
+    return 0;
+  }
+
+  /** Ends an attempt `begin` allowed: a failure is counted, a success clears the client's failures. */
+  end(client: string, ok: boolean, now = Date.now()): void {
+    const pending = (this.inFlight.get(client) ?? 1) - 1;
+    if (pending > 0) this.inFlight.set(client, pending);
+    else this.inFlight.delete(client);
+    this.globalInFlight = Math.max(0, this.globalInFlight - 1);
+    if (ok) this.succeed(client);
+    else this.fail(client, now);
   }
 
   fail(client: string, now = Date.now()): void {
