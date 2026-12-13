@@ -13,7 +13,7 @@ export const MAX_SHARD_LIST_CHARS = MAX_TEST_FILES * (MAX_TEST_PATH + 1);
  * - `POST /helper/v1/pair` {code, info} → {id, token}: a one-time pairing code from the admin UI
  *   becomes the helper's own token (only its hash is kept).
  * - `POST /helper/v1/heartbeat` (Bearer token) {state, version, info, update} → {version, image,
- *   paused, adminKey, coming}: every few seconds; ReviewBot answers with the version the helper must run.
+ *   paused, coming, resources}: every few seconds; ReviewBot answers with the version the helper must run.
  */
 
 export const HELPER_API = "/helper/v1";
@@ -99,8 +99,6 @@ export const heartbeatResponseSchema = z.object({
   image: text(300),
   /** Paused from the admin UI: it takes nothing new. */
   paused: z.boolean(),
-  /** The main computer's public SSH key for remote debugging (settings.helpers.adminKey), shown on the helper. */
-  adminKey: text(1000).catch("").default(""),
   /** Stages on their way to this helper (an older ReviewBot sends none). */
   coming: z.array(comingStageSchema).max(100).catch([]).default([]),
   /** Its resources as set in the admin UI (Helpers → Resources); null: as installed (an older ReviewBot sends none). */

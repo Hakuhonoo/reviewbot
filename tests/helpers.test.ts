@@ -9,7 +9,6 @@ import { settingsSchema } from "../src/config/schema.js";
 import { HelperAgent, PairingRefused, type Post } from "../src/helpers/agent.js";
 import { checkInstallInput, imageRegistry, reviewbotInstaller, type InstallInput } from "../src/helpers/install.js";
 import { encodeHelperKey } from "../src/helpers/mode.js";
-import { remoteDebuggingScript } from "../src/helpers/remote-debugging.js";
 import { appScript } from "../src/helpers/app-script.js";
 import { helperHandler, startHelperListener } from "../src/helpers/listener.js";
 import { HELPER_API, type ComingStage, type Heartbeat, type HelperInfo } from "../src/helpers/protocol.js";
@@ -205,7 +204,8 @@ describe("pairing and the helper store", () => {
 const versionsSeen: string[] = [];
 let versionSeenFails = false;
 async function serve(store: HelperStore, enabled = true, coming?: (id: string) => ComingStage[]) {
-  const server: Server = createServer(helperHandler({ store, tls: { key: "", cert: "", fingerprint: FP }, version: "1.3.0-abc", image: "ghcr.io/acme/reviewbot", enabled: () => enabled, limiter: new LoginLimiter(3, 60_000, 100), adminKey: () => "ssh-ed25519 AAAAmain main", coming, versionSeen: (v) => {
+  const server: Server = createServer(helperHandler({ store, tls: { key: "", cert: "", fingerprint: FP }, version: "1.3.0-abc", image: "ghcr.io/acme/reviewbot", enabled: () => enabled, limiter: new LoginLimiter(3, 60_000, 100),
+    coming, versionSeen: (v) => {
     if (versionSeenFails) throw new Error("EIO: status.json");
     versionsSeen.push(v);
   } }));
@@ -237,7 +237,8 @@ describe("the helper port", () => {
     expect(paired.status).toBe(200);
     const token = String(paired.body.token);
     const answer = await t.post(`${HELPER_API}/heartbeat`, beat({ version: "1.2.0-old" }), token);
-    expect(answer).toEqual({ status: 200, body: { version: "1.3.0-abc", image: "ghcr.io/acme/reviewbot", paused: false, adminKey: "ssh-ed25519 AAAAmain main", coming: [], resources: null } });
+    expect(answer).toEqual({ status: 200, body: { version: "1.3.0-abc", image: "ghcr.io/acme/reviewbot", paused: false,
+      coming: [], resources: null } });
     // Each report says its version (another one makes this ReviewBot check for an update).
     expect(versionsSeen.at(-1)).toBe("1.2.0-old");
     // The updater's files cannot be read: the report is still answered.
@@ -398,15 +399,6 @@ describe("the helper's own process", () => {
     expect(parse("http://192.168.1.100:8481")).toBe(false);
   });
 
-  it("the remote admin key is one public key line or nothing", () => {
-    const parse = (adminKey: string) => settingsSchema.safeParse({ helpers: { adminKey } }).success;
-    expect(parse("")).toBe(true);
-    expect(parse("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIabc reviewbot-helpers-admin")).toBe(true);
-    expect(parse("ssh-rsa AAAAB3NzaC1yc2E=")).toBe(true);
-    expect(parse("ssh-ed25519 AAAA key\nssh-ed25519 BBBB other")).toBe(false);
-    expect(parse('ssh-ed25519 AAAA" -Remove')).toBe(false);
-    expect(parse(["-----BEGIN OPENSSH", "PRIVATE KEY-----"].join(" "))).toBe(false);
-  });
 });
 
 describe("the installer", () => {
@@ -455,18 +447,13 @@ describe("the installer", () => {
     expect(imageRegistry("acme/reviewbot")).toBe("docker.io");
   });
 
-  it("carries the main computer's SSH key, the app and the debugging script, and asks when to start", () => {
-    const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIabc reviewbot-helpers";
-    const text = reviewbotInstaller({ ...input, debugKey: key });
-    expect(text).toContain(`[string]$DebugKey = '${key}',`);
+  it("carries the app and asks when to start", () => {
+    const text = reviewbotInstaller(input);
     expect(text).not.toContain("@@");
-    // Both scripts go in whole (here-strings), into the locked ProgramData folder, with Start menu and desktop shortcuts.
+    // The app goes in whole (a here-string), into the locked ProgramData folder, with Start menu and desktop shortcuts.
     expect(text.replace(/\r\n/g, "\n")).toContain(appScript().trimEnd());
-    expect(text).toContain("Allow remote debugging? (y / Enter = no)");
     expect(text).toContain("When should ReviewBot start on this computer?");
     expect(text).toContain("Start Menu\\Programs\\ReviewBot.lnk");
-    expect(() => reviewbotInstaller({ ...input, debugKey: "ssh-ed25519 AAAA' ; evil" })).toThrow(/debugKey/);
-    expect(reviewbotInstaller(input)).toContain("[string]$DebugKey = '',");
     // Eight steps without a key (the app is one), nine with it.
     expect(text).toContain("$script:Steps = 8");
     expect(text).toContain("$script:Steps = 9");
@@ -505,19 +492,6 @@ describe("the installer", () => {
     expect(app).not.toMatch(/\$\{|`/);
   });
 
-  it("remote debugging comes filled in with the main computer's address and key, checked first", () => {
-    const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIabc reviewbot-helpers";
-    const text = remoteDebuggingScript({ allowFrom: "192.168.1.100", publicKey: key });
-    expect(text).toContain("[string]$AllowFrom = '192.168.1.100',");
-    expect(text).toContain(`[string]$PublicKey = '${key}',`);
-    for (const bad of ["main.lan", "beef", "1234", "deadbeef", "a:b:c", "999.999.999.999", "0.0.0.0", "::"]) {
-      expect(() => remoteDebuggingScript({ allowFrom: bad, publicKey: key })).toThrow(/IP address/);
-    }
-    expect(remoteDebuggingScript({ allowFrom: "fd00::1", publicKey: key })).toContain("[string]$AllowFrom = 'fd00::1',");
-    expect(() => remoteDebuggingScript({ allowFrom: "192.168.1.100", publicKey: "ssh-ed25519 A'B" })).toThrow(/public key/);
-    const copy = readFileSync(path.join(__dirname, "..", "deploy", "allow-remote-debugging.ps1"), "utf8");
-    expect(copy.replace(/\r\n/g, "\n")).toBe(remoteDebuggingScript().replace(/\r\n/g, "\n"));
-  });
 
   it("the copy in deploy/ is the one this version makes", () => {
     const copy = readFileSync(path.join(__dirname, "..", "deploy", "install-reviewbot.ps1"), "utf8");

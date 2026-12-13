@@ -137,7 +137,17 @@ export function serve(): void {
     // A helper on a version not known here may be newer: the updater checks now, so both meet on it.
     const versions = updaterVersionCheck(updater, env.version);
     helperServer = startHelperListener(
-      { store, tls, version: env.version, image: env.image, enabled: () => config.get().settings.helpers.enabled, pool, measured: (id, bytes, ms) => remote.measured(id, bytes, ms), adminKey: () => config.get().settings.helpers.adminKey, versionSeen: (v) => versions.seen(v), coming: (id) => remote.coming(id) },
+      {
+        store,
+        tls,
+        version: env.version,
+        image: env.image,
+        enabled: () => config.get().settings.helpers.enabled,
+        pool,
+        measured: (id, bytes, ms) => remote.measured(id, bytes, ms),
+        versionSeen: (v) => versions.seen(v),
+        coming: (id) => remote.coming(id),
+      },
       env.helperPort,
       env.host,
       () => admin.detachHelpers()

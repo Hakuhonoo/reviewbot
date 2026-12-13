@@ -138,8 +138,6 @@ export class HelperAgent {
   /** What the last report brought, for the logs and /healthz. */
   paused = false;
   wanted = "";
-  /** The main computer's public SSH key, from the last report (shown in allow-remote-debugging). */
-  adminKey = "";
   /** Stages the main computer is packing for this helper, from the last report, and when it came. */
   coming: ComingStage[] = [];
   /** Its resources as set in the main ReviewBot's admin UI; null: as installed. */
@@ -263,7 +261,6 @@ export class HelperAgent {
     const answer = heartbeatResponseSchema.parse(res.body);
     this.paused = answer.paused;
     this.wanted = answer.version;
-    this.adminKey = answer.adminKey;
     this.coming = answer.coming;
     this.comingAt = Date.now();
     this.resources = answer.resources;
@@ -346,7 +343,6 @@ export type HelperRuntimeStatus = {
   error: string;
   /** The main ReviewBot refused the key: trying again does not help. */
   refused: boolean;
-  adminKey: string;
   capacity: number;
   running: { repo: string; number: number; stage: string; startedAt: number }[];
   /** Stages the main computer is packing for this helper (they run here once their files are sent). */
@@ -468,7 +464,6 @@ export function startHelperRuntime(env: Env, config: HelperConfig, deps: { datab
       wanted: agent.wanted,
       error: agent.lastError,
       refused: agent.refused,
-      adminKey: agent.adminKey,
       capacity: helperCapacity(machineInfo(""), agent.resources),
       running: [...worker.running.values()].map((r) => ({ repo: r.repo, number: r.number, stage: r.stage, startedAt: r.startedAt })),
       // Only from a recent report: when reports stop, nothing is known to be on its way.

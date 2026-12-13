@@ -1,13 +1,13 @@
 /**
  * reviewbot-app.ps1: the "ReviewBot" app on a Windows computer that install-reviewbot.ps1 set up
  * (Start menu and desktop shortcut). It shows how ReviewBot runs there and changes it later:
- * when it starts (when Windows starts, at log on, or only by hand), remote debugging on or off,
- * stop or start it, open its admin UI. The installer uses the same script (-SetStart, -Debug) for
- * its own questions, so there is one place that does each of these.
+ * when it starts (when Windows starts, at log on, or only by hand), stop or start it, open its
+ * admin UI. The installer uses the same script (-SetStart) for its own questions, so there is one
+ * place that does each of these.
  *
  * It lives in %ProgramData%\ReviewBot (only Administrators and SYSTEM may write there) beside
- * reviewbot.json (what the installer set up) and allow-remote-debugging.ps1. Written without
- * backticks and without a dollar sign followed by a brace, so it can live in a template here.
+ * reviewbot.json (what the installer set up). Written without backticks and without a dollar sign
+ * followed by a brace, so it can live in a template here.
  */
 
 /** The app script (UTF-8 text; the installer writes it with a BOM). */
@@ -15,12 +15,11 @@ export function appScript(): string {
   return SCRIPT;
 }
 
-const SCRIPT = String.raw`# reviewbot-app.ps1: ReviewBot on this computer: how it runs, when it starts, remote debugging.
+const SCRIPT = String.raw`# reviewbot-app.ps1: ReviewBot on this computer: how it runs and when it starts.
 # Start menu -> ReviewBot (it asks for administrator rights itself). From PowerShell, in its folder:
-#   powershell -ExecutionPolicy Bypass -File .\reviewbot-app.ps1 [-SetStart boot|logon|manual|desktop] [-Debug on|off] [-NoPause]
+#   powershell -ExecutionPolicy Bypass -File .\reviewbot-app.ps1 [-SetStart boot|logon|manual|desktop] [-NoPause]
 param(
   [ValidateSet('', 'boot', 'logon', 'manual', 'desktop')][string]$SetStart = '',
-  [ValidateSet('', 'on', 'off')][string]$Debug = '',
   # With -SetStart: start it now as well (the installer: WSL may have stopped while it asked).
   [switch]$Now,
   # No "Press Enter" at the end (for scripts, and the installer).
@@ -50,7 +49,6 @@ if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
 $Here = $PSScriptRoot
 $ConfigFile = Join-Path $Here 'reviewbot.json'
 $Task = 'ReviewBot (keeps WSL running)'
-$DebugState = Join-Path $env:ProgramData 'ReviewBotHelper\remote-admin.json'
 if (-not (Test-Path $ConfigFile)) { Write-Host ('Not set up here: ' + $ConfigFile + ' is missing (install-reviewbot.ps1 makes it).') -ForegroundColor Red; Wait-End; exit 1 }
 $Config = Get-Content $ConfigFile -Raw | ConvertFrom-Json
 # Only plain values from the file reach a command line.
@@ -178,25 +176,6 @@ function Fast-Startup {
   return ($p -and $p.HiberbootEnabled -eq 1)
 }
 
-function Set-Debug([string]$state) {
-  $script = Join-Path $Here 'allow-remote-debugging.ps1'
-  if (-not (Test-Path $script)) { Say ('Missing: ' + $script + ' (run install-reviewbot.ps1 again).') 'Red'; return }
-  $ErrorActionPreference = 'Continue'
-  if ($state -eq 'off') {
-    if (-not (Test-Path $DebugState)) { Say 'Remote debugging is off already.' 'Green'; return }
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Remove -NoPause
-    return
-  }
-  $ip = [string]$Config.mainIp
-  $key = [string]$Config.debugKey
-  if (-not $ip) { $ip = (Read-Host '   The main computer''s IP address').Trim() }
-  if (-not $key) {
-    Say 'The main computer''s public key: on the main computer, Helpers -> Add helper -> Look into the helper shows how to make it.'
-    $key = (Read-Host '   Its public key (one line: ssh-ed25519 AAAA...)').Trim()
-  }
-  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -AllowFrom $ip -PublicKey $key -NoPause
-  if ($LASTEXITCODE -eq 0) { $Config.mainIp = $ip; $Config.debugKey = $key; Save-Config }
-}
 
 function Stop-It {
   Say 'Stopping ReviewBot...'
@@ -223,17 +202,16 @@ function Show-State {
   elseif ($h.helper) { $state = 'running, helper of ' + [string]$Config.main; if ($h.helper.paired) { $state += ', joined' } elseif ($h.helper.refused) { $state += ', key refused' } else { $state += ', joining' } }
   else { $state = 'running (not a helper)' }
   if ($h -and $h.busy) { $state += ', busy' }
-  $debugText = 'off'
-  if (Test-Path $DebugState) { $debugText = 'on' }
+  $rows = @('ReviewBot on this computer', '-', ('State          ' + $state), ('Starts         ' + (Start-Text ([string]$Config.start))))
   Write-Host ''
-  Box @('ReviewBot on this computer', '-', ('State          ' + $state), ('Starts         ' + (Start-Text ([string]$Config.start))), ('Remote debug   ' + $debugText))
+  Box $rows
 }
 
 # ---------- what it was asked for, or the menu ----------
 try {
-  if ($SetStart -or $Debug) {
+  $asked = [bool]$SetStart
+  if ($asked) {
     if ($SetStart) { Set-Start $SetStart }
-    if ($Debug) { Set-Debug $Debug }
     Wait-End
     exit 0
   }
@@ -241,9 +219,8 @@ try {
     Show-State
     Write-Host ''
     Say '1  When it starts: Windows start / log on / by hand'
-    Say '2  Remote debugging: turn on / off'
-    Say '3  Stop  /  Start it now'
-    Say '4  Open its admin UI (http://127.0.0.1:8480)'
+    Say '2  Stop  /  Start it now'
+    Say '3  Open its admin UI (http://127.0.0.1:8480)'
     Say '0  Close'
     $choice = (Read-Host '   Choose').Trim()
     Write-Host ''
@@ -256,9 +233,8 @@ try {
         $m = (Read-Host '   Choose 1-3 (Enter = keep)').Trim()
         if ($m -eq '1') { Set-Start 'boot' } elseif ($m -eq '2') { Set-Start 'logon' } elseif ($m -eq '3') { Set-Start 'manual' }
       }
-      '2' { if (Test-Path $DebugState) { Set-Debug 'off' } else { Set-Debug 'on' } }
-      '3' { if (Health) { Stop-It } else { Start-It } }
-      '4' { Start-Process 'http://127.0.0.1:8480' }
+      '2' { if (Health) { Stop-It } else { Start-It } }
+      '3' { Start-Process 'http://127.0.0.1:8480' }
       '0' { exit 0 }
       '' { exit 0 }
     }

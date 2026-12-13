@@ -28,8 +28,6 @@ export type ListenerDeps = {
   pool?: HelperPool;
   /** A download of a job's file took this long (the helper's rate). */
   measured?: (helperId: string, bytes: number, ms: number) => void;
-  /** The public SSH key helpers show in their allow-remote-debugging command (settings.helpers.adminKey). */
-  adminKey?: () => string;
   /** A helper reported this version (src/helpers/version-check.ts: another one makes ReviewBot check for an update). */
   versionSeen?: (version: string) => void;
   /** The stages on their way to a helper (packed for it now), told in its heartbeat answer. */
@@ -129,7 +127,13 @@ export function helperHandler(deps: ListenerDeps) {
         const parsed = heartbeatSchema.safeParse(await readJson(req));
         if (!parsed.success) return send(res, 400, { error: "Not a heartbeat" });
         const { paused, resources } = deps.store.heartbeat(id, parsed.data, address);
-        const answer: HeartbeatResponse = { version: deps.version, image: deps.image, paused: paused || !deps.enabled(), adminKey: deps.adminKey?.() ?? "", coming: deps.coming?.(id) ?? [], resources };
+        const answer: HeartbeatResponse = {
+          version: deps.version,
+          image: deps.image,
+          paused: paused || !deps.enabled(),
+          coming: deps.coming?.(id) ?? [],
+          resources,
+        };
         // Only a shortcut to an update check (it reads the updater's files): never what fails a report.
         try {
           deps.versionSeen?.(parsed.data.version);

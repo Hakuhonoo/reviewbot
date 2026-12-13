@@ -232,7 +232,6 @@ export class Admin {
       fingerprint: this.helperPort?.fingerprint ?? "",
       port: this.helperPort?.port ?? 0,
       publicPort: this.helperPort?.publicPort ?? 0,
-      adminKey: s.helpers.adminKey,
       version: this.helperPort?.version ?? "",
       image: this.helperPort?.image ?? "",
       helpers: this.helperStore?.list(this.helperPort?.version ?? "") ?? [],
@@ -335,9 +334,13 @@ export class Admin {
     const address = this.config.get().settings.helpers.address;
     if (!address) throw new Error("Set this ReviewBot's address for helpers first (Helpers → Add helper)");
     const key = encodeHelperKey({ server: address, fingerprint: port.fingerprint, code: String(input.code ?? "") });
-    // This computer's SSH key, when set: the installer then offers remote debugging at its end.
-    const debugKey = this.config.get().settings.helpers.adminKey || undefined;
-    const content = reviewbotInstaller({ key, debugKey, image: port.image, version: port.version, memoryGb: Number(input.memoryGb ?? 8), cpus: Number(input.cpus ?? 4) });
+    const content = reviewbotInstaller({
+      key,
+      image: port.image,
+      version: port.version,
+      memoryGb: Number(input.memoryGb ?? 8),
+      cpus: Number(input.cpus ?? 4),
+    });
     return { filename: "install-reviewbot.ps1", content };
   }
 

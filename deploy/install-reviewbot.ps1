@@ -16,8 +16,6 @@ param(
   [string]$Version = '',
   [int]$MemoryGB = 8,
   [int]$Cpus = 4,
-  # The main computer's public SSH key: at the end it offers to let the main computer look in here.
-  [string]$DebugKey = '',
   # No "Press Enter" at the end (for scripts).
   [switch]$NoPause
 )
@@ -184,7 +182,6 @@ if ($HelperKey -cnotmatch '^(rbh1\.[A-Za-z0-9_-]{20,600})?\z') { Write-Host 'The
 if ($Image -cnotmatch '^[a-z0-9]+([._/:-][a-z0-9]+)*\z') { Write-Host 'Pass -Image, the ReviewBot image (Helpers -> Add helper on the main ReviewBot shows the whole command).' -ForegroundColor Red; Wait-End; exit 1 }
 if ($Version -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\z') { Write-Host 'Pass -Version, the ReviewBot version to install.' -ForegroundColor Red; Wait-End; exit 1 }
 if ($MemoryGB -lt 2 -or $MemoryGB -gt 1024) { Write-Host '-MemoryGB: 2 to 1024' -ForegroundColor Red; Wait-End; exit 1 }
-if ($DebugKey -and $DebugKey -cnotmatch '^ssh-(ed25519|rsa) [A-Za-z0-9+/=]+( [A-Za-z0-9@._-]+)?\z') { Write-Host '-DebugKey: a public key line (ssh-ed25519 AAAA... name)' -ForegroundColor Red; Wait-End; exit 1 }
 if ($Cpus -lt 1 -or $Cpus -gt 256) { Write-Host '-Cpus: 1 to 256' -ForegroundColor Red; Wait-End; exit 1 }
 $Main = ''
 if ($HelperKey) {
@@ -501,7 +498,7 @@ networks:
 # ---------- the questions, then the app (Start menu -> ReviewBot), which applies the answers ----------
 $interactive = $true
 try { if ([Console]::IsInputRedirected) { $interactive = $false } } catch { }
-# Only an IP address: allow-remote-debugging takes nothing else; with a name the app asks for the address.
+# The main computer's IP address (empty when it is reached by name).
 $mainIp = ''
 if ($Main) { $mainIp = $Main.Substring(0, $Main.LastIndexOf(':')).Trim('[', ']') }
 $ipAddress = $null
@@ -521,13 +518,6 @@ elseif ($interactive) {
   $m = (Read-Host '       Choose 1-3 (Enter = 1)').Trim()
   if ($m -eq '2') { $startMode = 'logon' } elseif ($m -eq '3') { $startMode = 'manual' } else { $startMode = 'boot' }
 }
-$wantDebug = $false
-if ($Main -and $DebugKey -and $mainIp -and $interactive) {
-  Write-Host ''
-  Write-Host ('       Optional: let the main computer (' + $mainIp + ') log in here over SSH, to look at what goes wrong.') -ForegroundColor Cyan
-  Write-Host '       Key login only, only from that address; Start menu -> ReviewBot turns it off again.' -ForegroundColor Cyan
-  $wantDebug = ((Read-Host '       Allow remote debugging? (y / Enter = no)') -match '^(y|yes|д|да)$')
-}
 
 try {
   Start-Step 'ReviewBot app (Start menu)'
@@ -535,12 +525,11 @@ try {
   $crlf = [string][char]13 + [string][char]10
   $appFile = Join-Path $AppDir 'reviewbot-app.ps1'
   $appText = @'
-# reviewbot-app.ps1: ReviewBot on this computer: how it runs, when it starts, remote debugging.
+# reviewbot-app.ps1: ReviewBot on this computer: how it runs and when it starts.
 # Start menu -> ReviewBot (it asks for administrator rights itself). From PowerShell, in its folder:
-#   powershell -ExecutionPolicy Bypass -File .\reviewbot-app.ps1 [-SetStart boot|logon|manual|desktop] [-Debug on|off] [-NoPause]
+#   powershell -ExecutionPolicy Bypass -File .\reviewbot-app.ps1 [-SetStart boot|logon|manual|desktop] [-NoPause]
 param(
   [ValidateSet('', 'boot', 'logon', 'manual', 'desktop')][string]$SetStart = '',
-  [ValidateSet('', 'on', 'off')][string]$Debug = '',
   # With -SetStart: start it now as well (the installer: WSL may have stopped while it asked).
   [switch]$Now,
   # No "Press Enter" at the end (for scripts, and the installer).
@@ -570,7 +559,6 @@ if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
 $Here = $PSScriptRoot
 $ConfigFile = Join-Path $Here 'reviewbot.json'
 $Task = 'ReviewBot (keeps WSL running)'
-$DebugState = Join-Path $env:ProgramData 'ReviewBotHelper\remote-admin.json'
 if (-not (Test-Path $ConfigFile)) { Write-Host ('Not set up here: ' + $ConfigFile + ' is missing (install-reviewbot.ps1 makes it).') -ForegroundColor Red; Wait-End; exit 1 }
 $Config = Get-Content $ConfigFile -Raw | ConvertFrom-Json
 # Only plain values from the file reach a command line.
@@ -698,25 +686,6 @@ function Fast-Startup {
   return ($p -and $p.HiberbootEnabled -eq 1)
 }
 
-function Set-Debug([string]$state) {
-  $script = Join-Path $Here 'allow-remote-debugging.ps1'
-  if (-not (Test-Path $script)) { Say ('Missing: ' + $script + ' (run install-reviewbot.ps1 again).') 'Red'; return }
-  $ErrorActionPreference = 'Continue'
-  if ($state -eq 'off') {
-    if (-not (Test-Path $DebugState)) { Say 'Remote debugging is off already.' 'Green'; return }
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Remove -NoPause
-    return
-  }
-  $ip = [string]$Config.mainIp
-  $key = [string]$Config.debugKey
-  if (-not $ip) { $ip = (Read-Host '   The main computer''s IP address').Trim() }
-  if (-not $key) {
-    Say 'The main computer''s public key: on the main computer, Helpers -> Add helper -> Look into the helper shows how to make it.'
-    $key = (Read-Host '   Its public key (one line: ssh-ed25519 AAAA...)').Trim()
-  }
-  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -AllowFrom $ip -PublicKey $key -NoPause
-  if ($LASTEXITCODE -eq 0) { $Config.mainIp = $ip; $Config.debugKey = $key; Save-Config }
-}
 
 function Stop-It {
   Say 'Stopping ReviewBot...'
@@ -743,17 +712,16 @@ function Show-State {
   elseif ($h.helper) { $state = 'running, helper of ' + [string]$Config.main; if ($h.helper.paired) { $state += ', joined' } elseif ($h.helper.refused) { $state += ', key refused' } else { $state += ', joining' } }
   else { $state = 'running (not a helper)' }
   if ($h -and $h.busy) { $state += ', busy' }
-  $debugText = 'off'
-  if (Test-Path $DebugState) { $debugText = 'on' }
+  $rows = @('ReviewBot on this computer', '-', ('State          ' + $state), ('Starts         ' + (Start-Text ([string]$Config.start))))
   Write-Host ''
-  Box @('ReviewBot on this computer', '-', ('State          ' + $state), ('Starts         ' + (Start-Text ([string]$Config.start))), ('Remote debug   ' + $debugText))
+  Box $rows
 }
 
 # ---------- what it was asked for, or the menu ----------
 try {
-  if ($SetStart -or $Debug) {
+  $asked = [bool]$SetStart
+  if ($asked) {
     if ($SetStart) { Set-Start $SetStart }
-    if ($Debug) { Set-Debug $Debug }
     Wait-End
     exit 0
   }
@@ -761,9 +729,8 @@ try {
     Show-State
     Write-Host ''
     Say '1  When it starts: Windows start / log on / by hand'
-    Say '2  Remote debugging: turn on / off'
-    Say '3  Stop  /  Start it now'
-    Say '4  Open its admin UI (http://127.0.0.1:8480)'
+    Say '2  Stop  /  Start it now'
+    Say '3  Open its admin UI (http://127.0.0.1:8480)'
     Say '0  Close'
     $choice = (Read-Host '   Choose').Trim()
     Write-Host ''
@@ -776,9 +743,8 @@ try {
         $m = (Read-Host '   Choose 1-3 (Enter = keep)').Trim()
         if ($m -eq '1') { Set-Start 'boot' } elseif ($m -eq '2') { Set-Start 'logon' } elseif ($m -eq '3') { Set-Start 'manual' }
       }
-      '2' { if (Test-Path $DebugState) { Set-Debug 'off' } else { Set-Debug 'on' } }
-      '3' { if (Health) { Stop-It } else { Start-It } }
-      '4' { Start-Process 'http://127.0.0.1:8480' }
+      '2' { if (Health) { Stop-It } else { Start-It } }
+      '3' { Start-Process 'http://127.0.0.1:8480' }
       '0' { exit 0 }
       '' { exit 0 }
     }
@@ -790,308 +756,16 @@ try {
 }
 
 '@
-  $debugText = @'
-# allow-remote-debugging.ps1: lets the main ReviewBot computer log in to this helper computer over
-# SSH, to look at what goes wrong here: its logs, docker, wsl, processes. Uses the OpenSSH server
-# built into Windows. On the helper computer: right-click it, Run with PowerShell (it asks for
-# administrator rights itself; the copy from the main computer's Helpers -> Add helper has the main
-# computer's address and key inside, else it asks for them). Run again while it is on, it offers to turn
-# it off. Or in PowerShell, in its folder:
-#
-#   powershell -ExecutionPolicy Bypass -File .\allow-remote-debugging.ps1 -AllowFrom <main computer's IP> -PublicKey "<ssh-ed25519 AAAA... name>"
-#   powershell -ExecutionPolicy Bypass -File .\allow-remote-debugging.ps1 -Remove
-#
-# - Only key login: passwords are turned off for SSH.
-# - Only from -AllowFrom (one or more addresses, comma separated): the firewall rule takes no other.
-# - The key goes to administrators_authorized_keys: it gives an administrator's PowerShell. Use the
-#   ReviewBot machine's own key for this, made for it alone.
-# - What it changes is noted in %ProgramData%\ReviewBotHelper\remote-admin.json (a folder only
-#   Administrators and SYSTEM can write); -Remove puts back exactly that: every key line it added,
-#   sshd_config, the SSH default shell, the SSH server's start mode and state and the built-in
-#   firewall rule, as they were before.
-param(
-  [string]$AllowFrom = '',
-  [string]$PublicKey = '',
-  [switch]$Remove,
-  # No "Press Enter" at the end (for scripts).
-  [switch]$NoPause
-)
-$ErrorActionPreference = 'Stop'
-try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
-# ---------- the screen: frames and steps ----------
-function Box([string[]]$lines, [string]$color = 'Cyan') {
-  $inner = 48
-  Write-Host ([string][char]0x2554 + ([string][char]0x2550 * $inner) + [string][char]0x2557) -ForegroundColor $color
-  foreach ($l in $lines) {
-    if ($l -eq '-') { Write-Host ([string][char]0x255F + ([string][char]0x2500 * $inner) + [string][char]0x2562) -ForegroundColor $color; continue }
-    $t = '  ' + $l
-    if ($t.Length -gt $inner) { $t = $t.Substring(0, $inner) }
-    Write-Host ([string][char]0x2551 + $t.PadRight($inner) + [string][char]0x2551) -ForegroundColor $color
-  }
-  Write-Host ([string][char]0x255A + ([string][char]0x2550 * $inner) + [string][char]0x255D) -ForegroundColor $color
-}
-$script:Step = 0
-# The rights step, then -Remove's three or the six of turning it on.
-$script:Steps = 7
-if ($Remove) { $script:Steps = 4 }
-function Start-Step([string]$name) {
-  $script:Step++
-  $script:Label = (' [' + $script:Step + '/' + $script:Steps + '] ' + $name + ' ').PadRight(44, '.')
-  Write-Host ($script:Label + ' ') -NoNewline
-}
-function End-Step([string]$note = '') { Write-Host '[ OK ]' -ForegroundColor Green -NoNewline; Write-Host (' ' + $note) }
-function Say($text) { Write-Host ('       ' + $text) -ForegroundColor Yellow }
-trap {
-  Write-Host '[ !! ]' -ForegroundColor Red
-  Write-Host ('       ' + $_.Exception.Message) -ForegroundColor Red
-  Write-Host '       It stopped at this step; run it again when it is fixed.'
-  Wait-End
-  exit 1
-}
-# Started from Explorer (right-click, Run with PowerShell) it asks for administrator rights itself and
-# goes on in a new window; every window waits for Enter at its end, so what it said can be read.
-function Wait-End {
-  if ($NoPause) { return }
-  try { if ([Console]::IsInputRedirected) { return } } catch { }
-  Write-Host ''
-  Read-Host 'Press Enter to close' | Out-Null
-}
-$me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
-if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-  # Again as administrator (Windows asks), with the same parameters.
-  $argv = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'))
-  foreach ($p in $PSBoundParameters.GetEnumerator()) {
-    if ($p.Value -is [System.Management.Automation.SwitchParameter]) { if ($p.Value.IsPresent) { $argv += ('-' + $p.Key) } }
-    else { $argv += ('-' + $p.Key); $argv += ('"' + ([string]$p.Value).Replace('"', '') + '"') }
-  }
-  Write-Host 'This needs administrator rights: Windows asks for them, then it goes on in a new window.'
-  try { Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $argv | Out-Null }
-  catch { Write-Host ('It did not start as administrator: ' + $_.Exception.Message) -ForegroundColor Red; Wait-End; exit 1 }
-  exit 0
-}
-
-Write-Host ''
-if ($Remove) { Box @('ReviewBot - remote debugging off', 'Puts back what allow-remote-debugging changed') }
-else { Box @('ReviewBot - allow remote debugging', 'So the main computer can look in here (SSH)') }
-Write-Host ''
-Start-Step 'Administrator rights'
-$me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
-if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'PowerShell does not run as administrator: open it with "Run as administrator" and run the same command.' }
-End-Step
-
-$keys = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'
-$config = Join-Path $env:ProgramData 'ssh\sshd_config'
-$stateDir = Join-Path $env:ProgramData 'ReviewBotHelper'
-$stateFile = Join-Path $stateDir 'remote-admin.json'
-$configBackup = Join-Path $stateDir 'sshd_config.before-reviewbot'
-$rule = 'ReviewBot remote debugging (SSH)'
-$oldRule = 'ReviewBot remote admin (SSH)'
-$shellKey = 'HKLM:\SOFTWARE\OpenSSH'
-
-# Administrators and SYSTEM only, by SID (the group names differ by language). Any user may make
-# folders in ProgramData, so the folder is locked down before anything in it is read or written.
-function Lock-Down([string]$path, [string]$grant) {
-  # Owned by Administrators (a user who made it first keeps no rights as its owner), then only
-  # Administrators and SYSTEM on it, and everything inside reset to inherit just that.
-  # /L: on a link itself, never its target (a planted junction must not hand over C:\Windows).
-  & icacls.exe $path /L /setowner '*S-1-5-32-544' /T /C | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw ('Could not take over ' + $path) }
-  & icacls.exe $path /L /inheritance:r /grant ('*S-1-5-32-544:' + $grant) /grant ('*S-1-5-18:' + $grant) | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw ('Could not restrict the access to ' + $path) }
-  if ((Get-Item $path).PSIsContainer -and @(Get-ChildItem -Force $path).Count) {
-    & icacls.exe (Join-Path $path '*') /L /reset /T /C | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw ('Could not reset the access inside ' + $path) }
-  }
-}
-# A folder (or anything in it) that Administrators or SYSTEM do not own, or a link in it, was made by
-# someone else before this script: it is moved aside and never read, so nothing planted there is trusted.
-$trusted = @('S-1-5-32-544', 'S-1-5-18')
-# Walked by hand, never into a link (PowerShell 5.1 follows junctions): the first link or foreign owner
-# is enough. The folder itself may be the link (a junction to a folder administrators own).
-function Test-Foreign([string]$path) {
-  $item = Get-Item -Force -LiteralPath $path
-  if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $true }
-  if ($trusted -notcontains (Get-Acl -LiteralPath $path).GetOwner([Security.Principal.SecurityIdentifier]).Value) { return $true }
-  if ($item.PSIsContainer) { foreach ($child in Get-ChildItem -Force -LiteralPath $path) { if (Test-Foreign $child.FullName) { return $true } } }
-  return $false
-}
-if (Test-Path $stateDir) {
-  if (Test-Foreign $stateDir) {
-    $aside = $stateDir + '.untrusted-' + (Get-Date -Format 'yyyyMMddHHmmss')
-    Rename-Item $stateDir $aside
-    Say ('Moved ' + $stateDir + ' aside to ' + $aside + ': someone other than an administrator made it or put files in it.')
-  }
-}
-New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
-Lock-Down $stateDir '(OI)(CI)F'
-
-# The state file is checked before any of it is used.
-function Read-State {
-  $s = Get-Content $stateFile -Raw | ConvertFrom-Json
-  if (@('Automatic', 'Manual', 'Disabled') -notcontains [string]$s.sshdStartType) { throw ('Not a start mode: ' + $s.sshdStartType) }
-  if ($s.defaultShell) {
-    # Restored only as a full path (no ..) under Windows or Program Files; any other shell the machine
-    # had is left for the owner to set back by hand (said by -Remove), never written from this file.
-    $shell = [IO.Path]::GetFullPath([string]$s.defaultShell)
-    if (-not $shell.StartsWith($env:SystemRoot + '\', 'OrdinalIgnoreCase') -and -not $shell.StartsWith($env:ProgramFiles + '\', 'OrdinalIgnoreCase')) {
-      $s | Add-Member -NotePropertyName shellByHand -NotePropertyValue $shell -Force
-      $s.defaultShell = $null
-    } else { $s.defaultShell = $shell }
-  }
-  foreach ($k in @($s.keys)) { if ([string]$k -cnotmatch '^ssh-(ed25519|rsa) [A-Za-z0-9+/=]+( [A-Za-z0-9@._-]+)?\z') { throw ('Not a key line: ' + $k) } }
-  return $s
-}
-
-# Run again while it is on (right-click, so no -Remove): it offers to turn it off.
-if (-not $Remove -and -not $PSBoundParameters.ContainsKey('AllowFrom') -and (Test-Path $stateFile) -and -not [Console]::IsInputRedirected) {
-  Write-Host '       Remote debugging is on already.' -ForegroundColor Yellow
-  if ((Read-Host '       Turn it off? (y = off, Enter = keep it on)') -match '^(y|yes|д|да)$') { $Remove = $true; $script:Steps = 4 }
-}
-
-if ($Remove) {
-  Start-Step 'What was changed before'
-  if (-not (Test-Path $stateFile)) { throw ('Nothing to remove: ' + $stateFile + ' does not exist (remote debugging was not set up by this script).') }
-  $state = Read-State
-  End-Step
-  Start-Step 'Firewall rule and key'
-  foreach ($r in @($rule, $oldRule)) { Get-NetFirewallRule -DisplayName $r -ErrorAction SilentlyContinue | Remove-NetFirewallRule }
-  if ($state.builtinRuleEnabled) { Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Enable-NetFirewallRule }
-  if (Test-Path $keys) {
-    $added = @($state.keys)
-    $kept = @(Get-Content $keys | Where-Object { $added -notcontains $_ })
-    Set-Content -Path $keys -Value $kept -Encoding ASCII
-  }
-  End-Step 'removed'
-  Start-Step 'SSH server as it was'
-  if (Test-Path $configBackup) { Copy-Item $configBackup $config -Force; Remove-Item $configBackup }
-  if ($state.defaultShell) { New-ItemProperty -Path $shellKey -Name DefaultShell -Value $state.defaultShell -PropertyType String -Force | Out-Null }
-  else { Remove-ItemProperty -Path $shellKey -Name DefaultShell -ErrorAction SilentlyContinue }
-  if ($state.shellByHand) { Say ('The SSH default shell was ' + $state.shellByHand + ' before: set it back by hand if you want it (HKLM:\SOFTWARE\OpenSSH, DefaultShell).') }
-  if ($state.sshdWasRunning) {
-    Set-Service sshd -StartupType $state.sshdStartType
-    Restart-Service sshd
-  } else {
-    Stop-Service sshd -ErrorAction SilentlyContinue
-    Set-Service sshd -StartupType $state.sshdStartType -ErrorAction SilentlyContinue
-  }
-  Remove-Item $stateFile
-  End-Step 'restored'
-  Write-Host ''
-  Box @('Done: remote debugging is off', '-', 'Every key it added and its firewall rule', 'are gone; sshd_config, the SSH shell and', 'the SSH server are as they were before.') 'Green'
-  Wait-End
-  exit 0
-}
-
-# Started without them (from Explorer): asked here; the main computer's admin UI shows both with Copy.
-if (-not $AllowFrom) { $AllowFrom = Read-Host "       The main computer's IP address (its Helpers page shows it)" }
-if (-not $PublicKey) { $PublicKey = [string](Read-Host "       The main computer's public key (one line: ssh-ed25519 AAAA...)") }
-$AllowFrom = $AllowFrom.Trim()
-$PublicKey = $PublicKey.Trim()
-Start-Step 'Main computer and its key'
-$addresses = @($AllowFrom.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-if (-not $addresses.Count) { throw 'Pass -AllowFrom with the ReviewBot machine''s address (e.g. 192.168.1.100).' }
-foreach ($a in $addresses) {
-  $parts = $a -split '/'
-  $ip = $null
-  if ($parts.Count -gt 2 -or -not [Net.IPAddress]::TryParse($parts[0], [ref]$ip)) { throw ('Not an IP address: ' + $a) }
-  # Written out in full (not 10 or 192.168.1, which .NET reads as other addresses), and a real one.
-  $full = if ($ip.AddressFamily -eq 'InterNetworkV6') { $parts[0].Contains(':') } else { $parts[0] -match '^\d{1,3}(\.\d{1,3}){3}\z' -and $ip.ToString() -eq $parts[0] }
-  if (-not $full -or $ip.Equals([Net.IPAddress]::Any) -or $ip.Equals([Net.IPAddress]::IPv6Any)) { throw ('Not the ReviewBot machine''s address: ' + $a) }
-  if ($parts.Count -eq 2) {
-    # A network, not one machine: at most a /24 (IPv4) or a /64 (IPv6), never 'everyone'.
-    $least = if ($ip.AddressFamily -eq 'InterNetworkV6') { 64 } else { 24 }
-    $most = if ($ip.AddressFamily -eq 'InterNetworkV6') { 128 } else { 32 }
-    if ($parts[1] -notmatch '^\d{1,3}\z' -or [int]$parts[1] -lt $least -or [int]$parts[1] -gt $most) { throw ('-AllowFrom ' + $a + ': give the ReviewBot machine''s address (a network at most /' + $least + ').') }
-  }
-}
-if ($PublicKey -cnotmatch '^ssh-(ed25519|rsa) [A-Za-z0-9+/=]+( [A-Za-z0-9@._-]+)?\z') { throw 'Pass -PublicKey with the whole public key line (ssh-ed25519 AAAA... name).' }
-End-Step ($addresses -join ', ')
-
-# 1. The OpenSSH server (a Windows feature); stopped until everything below is locked down.
-Start-Step 'OpenSSH server'
-$capability = Get-WindowsCapability -Online | Where-Object { $_.Name -like 'OpenSSH.Server*' } | Select-Object -First 1
-if ($capability.State -ne 'Installed') {
-  Add-WindowsCapability -Online -Name $capability.Name | Out-Null
-}
-# What was there before, noted once (running this again keeps the first note and adds its key).
-# A key that was there before this script stays after -Remove: only a key it added is noted.
-$present = (Test-Path $keys) -and (@(Get-Content $keys) -contains $PublicKey)
-if (Test-Path $stateFile) {
-  $note = Read-State
-  if (-not $present) { $note.keys = @(@($note.keys) + $PublicKey | Select-Object -Unique) }
-} else {
-  $service = Get-Service sshd
-  $builtin = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue
-  $shell = (Get-ItemProperty -Path $shellKey -Name DefaultShell -ErrorAction SilentlyContinue).DefaultShell
-  $note = [pscustomobject]@{ keys = @(@($PublicKey) | Where-Object { -not $present }); sshdWasRunning = ($service.Status -eq 'Running'); sshdStartType = $(if (@('Automatic', 'Manual', 'Disabled') -contains [string]$service.StartType) { [string]$service.StartType } else { 'Manual' }); builtinRuleEnabled = ($null -ne $builtin -and [string]$builtin.Enabled -eq 'True'); defaultShell = $shell }
-  # No sshd_config yet (right after the feature is installed): the default one, without starting the server.
-  New-Item -ItemType Directory -Force -Path (Split-Path $config) | Out-Null
-  if (-not (Test-Path $config)) { Copy-Item (Join-Path $env:ProgramData 'ssh\sshd_config_default') $config -ErrorAction SilentlyContinue }
-  if (-not (Test-Path $config)) { Copy-Item (Join-Path $env:SystemRoot 'System32\OpenSSH\sshd_config_default') $config }
-  Copy-Item $config $configBackup -Force
-}
-Set-Content -Path $stateFile -Value ($note | ConvertTo-Json) -Encoding ASCII
-Stop-Service sshd -ErrorAction SilentlyContinue
-End-Step 'installed'
-
-Start-Step 'Key login only (no passwords)'
-# 2. Key login only, PowerShell as the shell. Only the global part of sshd_config (before the first
-#    Match block) is changed: inside a Match block the global value is not the one that applies.
-$lines = @(Get-Content $config)
-$firstMatch = $lines.Count
-for ($n = 0; $n -lt $lines.Count; $n++) { if ($lines[$n] -match '^[ \t]*Match[ \t]') { $firstMatch = $n; break } }
-# Every way to a password is closed (keyboard-interactive can ask for one too), and the key is the only method.
-foreach ($pair in @(@('PasswordAuthentication', 'no'), @('KbdInteractiveAuthentication', 'no'), @('ChallengeResponseAuthentication', 'no'), @('PubkeyAuthentication', 'yes'), @('AuthenticationMethods', 'publickey'))) {
-  $set = $false
-  for ($n = 0; $n -lt $firstMatch; $n++) {
-    if ($lines[$n] -match ('^[ \t]*#?[ \t]*' + $pair[0] + '[ \t]+\S+[ \t]*$')) { $lines[$n] = $pair[0] + ' ' + $pair[1]; $set = $true }
-  }
-  if (-not $set) { $lines = @($pair[0] + ' ' + $pair[1]) + $lines; $firstMatch++ }
-}
-Set-Content -Path $config -Value $lines -Encoding ASCII
-New-ItemProperty -Path $shellKey -Name DefaultShell -Value (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -PropertyType String -Force | Out-Null
-
-End-Step
-Start-Step 'The main computer key'
-# 3. The key (administrators read it only from this file, with only SYSTEM and Administrators on it)
-$current = @()
-if (Test-Path $keys) { $current = @(Get-Content $keys | Where-Object { $_ -and $_ -ne $PublicKey }) }
-$current += $PublicKey
-Set-Content -Path $keys -Value $current -Encoding ASCII
-Lock-Down $keys 'F'
-
-# 4. The firewall: SSH only from the ReviewBot machine (the feature's own open rule is turned off)
-End-Step 'in place'
-Start-Step 'Firewall: SSH from the main computer'
-Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Disable-NetFirewallRule
-foreach ($r in @($rule, $oldRule)) { Get-NetFirewallRule -DisplayName $r -ErrorAction SilentlyContinue | Remove-NetFirewallRule }
-New-NetFirewallRule -DisplayName $rule -Direction Inbound -Protocol TCP -LocalPort 22 -RemoteAddress $addresses -Profile Any -Action Allow | Out-Null
-
-End-Step 'only them'
-# 5. Only now, with all of it in place, the server starts.
-Start-Step 'Start the SSH server'
-Set-Service sshd -StartupType Automatic
-Start-Service sshd
-End-Step 'running'
-Write-Host ''
-Box @('Done: the main computer can look in here', '-', ('From ' + ($addresses -join ', ') + ', with its key only:'), ('  ssh ' + $env:USERNAME + '@' + $env:COMPUTERNAME), '', 'Undo: allow-remote-debugging.ps1 -Remove') 'Green'
-Wait-End
-
-'@
   [IO.File]::WriteAllText($appFile, $appText.Replace([string][char]10, $crlf), $utf8Bom)
-  [IO.File]::WriteAllText((Join-Path $AppDir 'allow-remote-debugging.ps1'), $debugText.Replace([string][char]10, $crlf), $utf8Bom)
   # What the app needs to know. Run again, what this file does not carry (an address or key entered in
   # the app, the start chosen there) is kept; the start is set again just below.
   $configFile = Join-Path $AppDir 'reviewbot.json'
   $before = $null
   if (Test-Path $configFile) { try { $before = Get-Content $configFile -Raw | ConvertFrom-Json } catch { $before = $null } }
   if (-not $mainIp -and $before -and $before.main -eq $Main) { $mainIp = [string]$before.mainIp }
-  # The key only with its own main computer: another one's key must never get in here.
-  $keepKey = $DebugKey
-  if (-not $keepKey -and $before -and $before.main -eq $Main) { $keepKey = [string]$before.debugKey }
   $keepStart = ''
   if ($before) { $keepStart = [string]$before.start }
-  $config = [ordered]@{ distro = $Distro; desktop = $desktop; user = $me.Identity.Name; main = $Main; mainIp = $mainIp; debugKey = $keepKey; start = $keepStart }
+  $config = [ordered]@{ distro = $Distro; desktop = $desktop; user = $me.Identity.Name; main = $Main; mainIp = $mainIp; start = $keepStart }
   [IO.File]::WriteAllText($configFile, ($config | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))
   # Shortcuts for every user (Start menu, desktop): the app asks for administrator rights itself.
   $shell = New-Object -ComObject WScript.Shell
@@ -1100,7 +774,7 @@ Wait-End
     $link.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $link.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $appFile + '"'
     $link.WorkingDirectory = $AppDir
-    $link.Description = 'ReviewBot on this computer: how it runs, when it starts, remote debugging'
+    $link.Description = 'ReviewBot on this computer: how it runs and when it starts'
     $link.Save()
   }
   End-Step 'OK' 'Start menu and desktop'
@@ -1112,16 +786,12 @@ Write-Host ''
 $startText = 'not set (see above; Start menu -> ReviewBot)'
 $saved = Get-Content $configFile -Raw | ConvertFrom-Json
 switch ([string]$saved.start) { 'boot' { $startText = 'when Windows starts' } 'logon' { $startText = 'when you log on' } 'manual' { $startText = 'only by hand' } 'desktop' { $startText = 'with Docker Desktop' } }
-$debugNote = 'off'
-if ($wantDebug) {
-  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $appFile -Debug on -NoPause
-  if (Test-Path (Join-Path $env:ProgramData 'ReviewBotHelper\remote-admin.json')) { $debugNote = 'on' } else { $debugNote = 'not set up (see above)' }
-} elseif (Test-Path (Join-Path $env:ProgramData 'ReviewBotHelper\remote-admin.json')) { $debugNote = 'on' }
 
 Write-Host ''
 $admin = 'http://127.0.0.1:8480'
 if ($Main) {
-  $lines = @('Done: this computer is a helper', '-', ('Main computer   ' + $Main), ('Limits          ' + $Cpus + ' cores, ' + $MemoryGB + ' GB (change them in the main'), '                ReviewBot: Helpers -> Resources)', ('Starts          ' + $startText), ('Remote debug    ' + $debugNote), ('Admin UI here   ' + $admin), '', 'To change this later:', '  Start menu -> ReviewBot')
+  $lines = @('Done: this computer is a helper', '-', ('Main computer   ' + $Main), ('Limits          ' + $Cpus + ' cores, ' + $MemoryGB + ' GB (change them in the main'), '                ReviewBot: Helpers -> Resources)', ('Starts          ' + $startText))
+  $lines += @(('Admin UI here   ' + $admin), '', 'To change this later:', '  Start menu -> ReviewBot')
 } else {
   $lines = @('Done: ReviewBot runs here', '-', ('Starts     ' + $startText), ('Admin UI   ' + $admin + '  (admin / admin)'), '', 'To make it a helper: a helper key in', 'Settings -> Work as a helper.', 'To change how it starts: Start menu -> ReviewBot')
 }

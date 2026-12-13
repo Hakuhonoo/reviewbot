@@ -14,14 +14,11 @@
  * brace, so it can live in a template here.
  */
 
-import { PUBLIC_KEY, remoteDebuggingBody } from "./remote-debugging.js";
 import { appScript } from "./app-script.js";
 
 export type InstallInput = {
   /** The helper key (rbh1.…); empty: ReviewBot is installed without joining anything. */
   key: string;
-  /** The main computer's public SSH key: the installer then offers remote debugging at its end. */
-  debugKey?: string;
   /** Image without tag, and the version (tag) to run. */
   image: string;
   version: string;
@@ -31,7 +28,6 @@ export type InstallInput = {
 
 const PATTERNS: Record<keyof InstallInput, RegExp> = {
   key: /^(rbh1\.[A-Za-z0-9_-]{20,600})?$/,
-  debugKey: /^(ssh-(ed25519|rsa) [A-Za-z0-9+/=]+( [A-Za-z0-9@._-]+)?)?$/,
   image: /^[a-z0-9]+([._/:-][a-z0-9]+)*$/,
   version: /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/,
   memoryGb: /^\d+$/,
@@ -39,7 +35,6 @@ const PATTERNS: Record<keyof InstallInput, RegExp> = {
 };
 
 export function checkInstallInput(input: InstallInput): InstallInput {
-  if (input.debugKey && !PUBLIC_KEY.test(input.debugKey)) throw new Error("Not usable in the installer: debugKey");
   for (const [key, pattern] of Object.entries(PATTERNS) as [keyof InstallInput, RegExp][]) {
     if (!pattern.test(String(input[key] ?? ""))) throw new Error(`Not usable in the installer: ${key} ${JSON.stringify(input[key])}`);
   }
@@ -58,8 +53,6 @@ export const imageRegistry = (image: string) => {
 export function reviewbotInstaller(raw?: InstallInput): string {
   const i = raw ? checkInstallInput(raw) : null;
   const text = SCRIPT.replace("@@KEY@@", i?.key ?? "")
-    .replace("@@DEBUGKEY@@", i?.debugKey ?? "")
-    .replace("@@DEBUGSCRIPT@@", () => remoteDebuggingBody())
     .replace("@@APPSCRIPT@@", () => appScript())
     .replace("@@IMAGE@@", i?.image ?? "")
     .replace("@@VERSION@@", i?.version ?? "")
@@ -87,8 +80,6 @@ param(
   [string]$Version = '@@VERSION@@',
   [int]$MemoryGB = @@MEMORY@@,
   [int]$Cpus = @@CPUS@@,
-  # The main computer's public SSH key: at the end it offers to let the main computer look in here.
-  [string]$DebugKey = '@@DEBUGKEY@@',
   # No "Press Enter" at the end (for scripts).
   [switch]$NoPause
 )
@@ -255,7 +246,6 @@ if ($HelperKey -cnotmatch '^(rbh1\.[A-Za-z0-9_-]{20,600})?\z') { Write-Host 'The
 if ($Image -cnotmatch '^[a-z0-9]+([._/:-][a-z0-9]+)*\z') { Write-Host 'Pass -Image, the ReviewBot image (Helpers -> Add helper on the main ReviewBot shows the whole command).' -ForegroundColor Red; Wait-End; exit 1 }
 if ($Version -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\z') { Write-Host 'Pass -Version, the ReviewBot version to install.' -ForegroundColor Red; Wait-End; exit 1 }
 if ($MemoryGB -lt 2 -or $MemoryGB -gt 1024) { Write-Host '-MemoryGB: 2 to 1024' -ForegroundColor Red; Wait-End; exit 1 }
-if ($DebugKey -and $DebugKey -cnotmatch '^ssh-(ed25519|rsa) [A-Za-z0-9+/=]+( [A-Za-z0-9@._-]+)?\z') { Write-Host '-DebugKey: a public key line (ssh-ed25519 AAAA... name)' -ForegroundColor Red; Wait-End; exit 1 }
 if ($Cpus -lt 1 -or $Cpus -gt 256) { Write-Host '-Cpus: 1 to 256' -ForegroundColor Red; Wait-End; exit 1 }
 $Main = ''
 if ($HelperKey) {
@@ -572,7 +562,7 @@ networks:
 # ---------- the questions, then the app (Start menu -> ReviewBot), which applies the answers ----------
 $interactive = $true
 try { if ([Console]::IsInputRedirected) { $interactive = $false } } catch { }
-# Only an IP address: allow-remote-debugging takes nothing else; with a name the app asks for the address.
+# The main computer's IP address (empty when it is reached by name).
 $mainIp = ''
 if ($Main) { $mainIp = $Main.Substring(0, $Main.LastIndexOf(':')).Trim('[', ']') }
 $ipAddress = $null
@@ -592,13 +582,6 @@ elseif ($interactive) {
   $m = (Read-Host '       Choose 1-3 (Enter = 1)').Trim()
   if ($m -eq '2') { $startMode = 'logon' } elseif ($m -eq '3') { $startMode = 'manual' } else { $startMode = 'boot' }
 }
-$wantDebug = $false
-if ($Main -and $DebugKey -and $mainIp -and $interactive) {
-  Write-Host ''
-  Write-Host ('       Optional: let the main computer (' + $mainIp + ') log in here over SSH, to look at what goes wrong.') -ForegroundColor Cyan
-  Write-Host '       Key login only, only from that address; Start menu -> ReviewBot turns it off again.' -ForegroundColor Cyan
-  $wantDebug = ((Read-Host '       Allow remote debugging? (y / Enter = no)') -match '^(y|yes|д|да)$')
-}
 
 try {
   Start-Step 'ReviewBot app (Start menu)'
@@ -608,23 +591,16 @@ try {
   $appText = @'
 @@APPSCRIPT@@
 '@
-  $debugText = @'
-@@DEBUGSCRIPT@@
-'@
   [IO.File]::WriteAllText($appFile, $appText.Replace([string][char]10, $crlf), $utf8Bom)
-  [IO.File]::WriteAllText((Join-Path $AppDir 'allow-remote-debugging.ps1'), $debugText.Replace([string][char]10, $crlf), $utf8Bom)
   # What the app needs to know. Run again, what this file does not carry (an address or key entered in
   # the app, the start chosen there) is kept; the start is set again just below.
   $configFile = Join-Path $AppDir 'reviewbot.json'
   $before = $null
   if (Test-Path $configFile) { try { $before = Get-Content $configFile -Raw | ConvertFrom-Json } catch { $before = $null } }
   if (-not $mainIp -and $before -and $before.main -eq $Main) { $mainIp = [string]$before.mainIp }
-  # The key only with its own main computer: another one's key must never get in here.
-  $keepKey = $DebugKey
-  if (-not $keepKey -and $before -and $before.main -eq $Main) { $keepKey = [string]$before.debugKey }
   $keepStart = ''
   if ($before) { $keepStart = [string]$before.start }
-  $config = [ordered]@{ distro = $Distro; desktop = $desktop; user = $me.Identity.Name; main = $Main; mainIp = $mainIp; debugKey = $keepKey; start = $keepStart }
+  $config = [ordered]@{ distro = $Distro; desktop = $desktop; user = $me.Identity.Name; main = $Main; mainIp = $mainIp; start = $keepStart }
   [IO.File]::WriteAllText($configFile, ($config | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))
   # Shortcuts for every user (Start menu, desktop): the app asks for administrator rights itself.
   $shell = New-Object -ComObject WScript.Shell
@@ -633,7 +609,7 @@ try {
     $link.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $link.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $appFile + '"'
     $link.WorkingDirectory = $AppDir
-    $link.Description = 'ReviewBot on this computer: how it runs, when it starts, remote debugging'
+    $link.Description = 'ReviewBot on this computer: how it runs and when it starts'
     $link.Save()
   }
   End-Step 'OK' 'Start menu and desktop'
@@ -645,16 +621,12 @@ Write-Host ''
 $startText = 'not set (see above; Start menu -> ReviewBot)'
 $saved = Get-Content $configFile -Raw | ConvertFrom-Json
 switch ([string]$saved.start) { 'boot' { $startText = 'when Windows starts' } 'logon' { $startText = 'when you log on' } 'manual' { $startText = 'only by hand' } 'desktop' { $startText = 'with Docker Desktop' } }
-$debugNote = 'off'
-if ($wantDebug) {
-  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $appFile -Debug on -NoPause
-  if (Test-Path (Join-Path $env:ProgramData 'ReviewBotHelper\remote-admin.json')) { $debugNote = 'on' } else { $debugNote = 'not set up (see above)' }
-} elseif (Test-Path (Join-Path $env:ProgramData 'ReviewBotHelper\remote-admin.json')) { $debugNote = 'on' }
 
 Write-Host ''
 $admin = 'http://127.0.0.1:8480'
 if ($Main) {
-  $lines = @('Done: this computer is a helper', '-', ('Main computer   ' + $Main), ('Limits          ' + $Cpus + ' cores, ' + $MemoryGB + ' GB (change them in the main'), '                ReviewBot: Helpers -> Resources)', ('Starts          ' + $startText), ('Remote debug    ' + $debugNote), ('Admin UI here   ' + $admin), '', 'To change this later:', '  Start menu -> ReviewBot')
+  $lines = @('Done: this computer is a helper', '-', ('Main computer   ' + $Main), ('Limits          ' + $Cpus + ' cores, ' + $MemoryGB + ' GB (change them in the main'), '                ReviewBot: Helpers -> Resources)', ('Starts          ' + $startText))
+  $lines += @(('Admin UI here   ' + $admin), '', 'To change this later:', '  Start menu -> ReviewBot')
 } else {
   $lines = @('Done: ReviewBot runs here', '-', ('Starts     ' + $startText), ('Admin UI   ' + $admin + '  (admin / admin)'), '', 'To make it a helper: a helper key in', 'Settings -> Work as a helper.', 'To change how it starts: Start menu -> ReviewBot')
 }

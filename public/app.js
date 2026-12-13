@@ -4460,10 +4460,6 @@ async function renderHelpers(main) {
   show(data);
 }
 
-/** Whether a host is an IPv4 or IPv6 address (allow-remote-debugging.ps1 takes only those). */
-function ipLiteral(host) {
-  return /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || (host.includes(":") && /^[0-9a-f:.]+$/i.test(host));
-}
 
 /** A command to run, with a button that copies it. One with a <placeholder> to fill in first has no button: pasted as is, it would fail. */
 function codeBlock(command) {
@@ -4478,9 +4474,6 @@ function whereTag(which) {
   return which === "this" ? h("span", { class: "where-tag this" }, "On this computer") : h("span", { class: "where-tag helper" }, "On the helper computer");
 }
 
-/** The SSH key this computer uses to look into helpers: made once, its public line pasted into Helpers. */
-const KEYGEN_COMMAND = 'ssh-keygen -t ed25519 -C reviewbot-helpers -f "$env:USERPROFILE\\.ssh\\reviewbot_helpers"';
-const KEY_SHOW_COMMAND = 'Get-Content "$env:USERPROFILE\\.ssh\\reviewbot_helpers.pub"';
 
 /** How to run one of the scripts: from its folder, no path to type. `where`: where the file is. */
 function runFile(name, where) {
@@ -4490,19 +4483,6 @@ function runFile(name, where) {
     h("li", {}, "At the end the window waits for Enter, so you can read what it says."));
 }
 
-/** How to turn remote debugging on at a helper computer, and what it asks for: the main computer's address and key. */
-function remoteDebuggingAnswers(mainHost, key) {
-  return [
-    h("ol", { class: "small install-steps" },
-      h("li", {}, ["On the helper computer: Start menu → ", h("strong", {}, "ReviewBot"), " (installed by install-reviewbot.ps1; it asks for administrator rights itself)."]),
-      h("li", {}, ["Choose ", h("strong", {}, "2  Remote debugging"), ". The installer asks this too, at its end, when this computer's key was set before it was downloaded."])),
-    h("p", { class: "small" }, "If it asks, paste:"),
-    h("div", { class: "muted small" }, "The main computer's IP address"),
-    ipLiteral(mainHost) ? codeBlock(mainHost) : h("p", { class: "small" }, "This computer's IP address (not a name): its network settings show it."),
-    h("div", { class: "muted small" }, "The main computer's public key"),
-    codeBlock(key),
-  ];
-}
 
 /** The Add helper dialog: this ReviewBot's address, then the helper key and how to use it on the helper computer. */
 function addHelperDialog(current, onChange) {
@@ -4608,7 +4588,6 @@ function addHelperDialog(current, onChange) {
     tick();
     clearInterval(timer);
     timer = setInterval(tick, 1000);
-    const mainHost = (() => { try { return new URL(server).hostname.replace(/^\[|\]$/g, ""); } catch { return ""; } })();
     let tab = "windows";
     const tabBody = h("div", { class: "stack" });
     const tabs = h("div", { class: "seg", role: "tablist", "aria-label": "What the helper computer has" });
@@ -4647,37 +4626,13 @@ function addHelperDialog(current, onChange) {
            limitsError,
            runFile("install-reviewbot.ps1", "on the helper computer, where you copied it"),
            h("p", { class: "muted small" }, "It shows each step: virtualization, WSL2 (a restart, then run it again), the limits in .wslconfig, Docker (Docker Desktop if it runs, else Docker Engine in WSL), ReviewBot at this version, and joining this computer."),
-           h("p", { class: "muted small" }, ["At its end it asks when ReviewBot starts there (when Windows starts, at log on, or by hand) and, when this computer's key is set below, whether to allow remote debugging. Later: Start menu → ", h("strong", {}, "ReviewBot"), " on the helper computer changes both. Run again on a helper of this ReviewBot, it keeps the pairing."])]
+           h("p", { class: "muted small" }, ["At its end it asks when ReviewBot starts there (when Windows starts, at log on, or by hand)",
+             ". To change it later: Start menu → ", h("strong", {}, "ReviewBot"), " on the helper computer. Run again on a helper of this ReviewBot, it keeps the pairing."])]
         : tab === "running"
           ? pasteKey("Why: a ReviewBot that runs there already only needs the key; it then checks no pull requests of its own (its settings stay).")
           : [...pasteKey(["Why: a helper is ReviewBot in helper mode. Install ReviewBot there as usual (the ", h("code", {}, "deploy"), " folder, ", h("code", {}, "docker compose up -d"), "), then:"]),
              h("p", { class: "muted small" }, ["Or set ", h("code", {}, "REVIEWBOT_HELPER_KEY"), " to the key in its compose environment before it starts."])]));
     };
-    // Looking into the helper: this computer's SSH key may log in to it (key only), for debugging.
-    const adminKey = h("input", { class: "mono grow", value: data.adminKey || "", placeholder: "ssh-ed25519 AAAA… reviewbot-helpers", "aria-label": "This computer's public SSH key" });
-    const adminBody = h("div", { class: "stack-tight" });
-    const drawAdmin = () => {
-      const key = (data.adminKey || "").trim();
-      adminBody.replaceChildren(
-        h("p", { class: "small" }, "Why: so this computer can log in to the helper computer over SSH and see what goes wrong there. Optional."),
-        h("div", { class: "row" }, whereTag("this"), h("span", { class: "small" }, "Once: make this computer's key (press Enter at the questions: no passphrase), then show its public line:")),
-        codeBlock(KEYGEN_COMMAND),
-        codeBlock(KEY_SHOW_COMMAND),
-        h("div", { class: "row nowrap" }, adminKey,
-          h("button", { type: "button", onclick: async () => {
-            const value = adminKey.value.trim();
-            const stored = await act(() => api("PUT", "/settings", { helpers: { adminKey: value } }), value ? "Key saved" : "Key removed");
-            if (stored) { data.adminKey = value; drawAdmin(); }
-          } }, "Save")),
-        ...(key
-          ? [h("div", { class: "row" }, whereTag("helper"), h("span", { class: "small" }, "Allow it there:")),
-             ...remoteDebuggingAnswers(mainHost, key),
-             h("div", { class: "row" }, whereTag("this"), h("span", { class: "small" }, "Then, with the helper computer's user and address:")),
-             codeBlock('ssh -i "$env:USERPROFILE\\.ssh\\reviewbot_helpers" <helper user>@<helper computer address>')]
-          : []));
-    };
-    drawAdmin();
-    const admin = h("details", {}, h("summary", {}, "Look into the helper from this computer (optional)"), adminBody);
     drawTabs();
     status.hidden = false;
     status.className = "callout info";
@@ -4692,7 +4647,6 @@ function addHelperDialog(current, onChange) {
       h("p", { class: "small" }, "Then, on the helper computer — pick what it has:"),
       tabs,
       tabBody,
-      admin,
       status,
       h("div", { class: "row end" },
         h("button", { type: "button", onclick: () => { status.hidden = true; first(); } }, "New key"),
@@ -4793,13 +4747,6 @@ function renderHelperOverview(main) {
         m.running.length
           ? h("div", { class: "stack-tight" }, m.running.map((r) => h("div", { class: "row" }, h("span", { class: "grow" }, `${r.repo} #${r.number} · ${r.stage}`), h("span", { class: "muted small" }, durationText(r.startedAt)))))
           : h("div", { class: "empty" }, "Nothing right now: stages come when the main ReviewBot finds a helper finishes them sooner.")),
-      h("section", { class: "panel", "aria-labelledby": "helper-debug-h" },
-        h("div", { class: "row" }, whereTag("this"), h("h2", { id: "helper-debug-h" }, "Allow remote debugging (optional)")),
-        h("p", { class: "small" }, "Why: so the main computer can log in here over SSH and look at what goes wrong. Key login only, only from the main computer."),
-        ...(m.adminKey
-          ? remoteDebuggingAnswers(mainHost, m.adminKey)
-          : [h("p", { class: "muted small" }, "What to paste shows here once the main computer has its key (there: Helpers → Add helper → Look into the helper).")]),
-        h("p", { class: "muted small" }, ["Turn it off: Start menu → ", h("strong", {}, "ReviewBot"), " → 2."])),
       h("p", { class: "muted small" }, "Runs, Repositories and Helpers are hidden while this computer is a helper; its own settings and repositories are kept for when it stops."));
   };
   draw(state.helperMode);

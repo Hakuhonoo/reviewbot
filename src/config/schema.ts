@@ -310,11 +310,6 @@ export const helpersSettingsSchema = z.object({
    */
   // Only scheme, host and port: the install files take nothing else (src/helpers/install.ts).
   address: z.union([z.literal(""), z.string().max(300).regex(/^https:\/\/[A-Za-z0-9.\-[\]:]+(:\d{1,5})?\/?$/, "https://<address>:<port>, nothing after it")]).default(""),
-  /**
-   * This computer's public SSH key for looking into helpers (ssh-keygen, as the Add helper dialog
-   * says): the dialog and the helpers show it in their allow-remote-debugging.ps1 command. A public key.
-   */
-  adminKey: z.union([z.literal(""), z.string().max(1000).regex(/^ssh-(ed25519|rsa) [A-Za-z0-9+/=]+( [A-Za-z0-9@._-]+)?$/, "an ssh-ed25519 or ssh-rsa public key line")]).default(""),
 });
 
 export const settingsSchema = z.object({

@@ -178,9 +178,9 @@ stages. `create_helper_code` makes a one-time pairing code (15 minutes) and, onc
 set (`update_settings`), its **helper key** (`rbh1.…`: the address, the certificate fingerprint and the
 code in one line) for the owner. A helper is an ordinary ReviewBot in helper mode: on the helper
 computer the owner runs `install-reviewbot.ps1` (Windows; Helpers → Add helper gives it with the key
-inside: it also asks when ReviewBot starts there and about remote debugging, and installs the
-ReviewBot app, Start menu → ReviewBot, to change both later) or pastes the key into Settings → Work as
-a helper. On the main computer helpers need the
+inside: it also asks when ReviewBot starts there, and installs the ReviewBot app, Start menu →
+ReviewBot, to change that later) or pastes the key into Settings → Work as a helper.
+On the main computer helpers need the
 helper port opened once: `deploy\let-helpers-connect.ps1` (right-click, Run with PowerShell; it asks
 for administrator rights itself and waits for Enter at the end).
 `update_helper` renames, pauses or resumes a helper, or marks it external, and sets its `resources`
@@ -190,8 +190,6 @@ its machine's `info.cpus`/`memoryMb` (its container) and `hostCpus`/`hostMemoryM
 given), and `here` the same for this computer (`cores`, `coresInUse`, `limits`, `limitsError`,
 `limitsWaiting`); `remove_helper` unpairs it
 (ask first). `helpers.enabled: false` in `update_settings` keeps every stage here.
-`helpers.adminKey` is this machine's public SSH key (one line) for looking into helpers: Add helper
-and the helpers show their `allow-remote-debugging.ps1` command with it.
 
 A long test stage can run in **shards** here and on helpers at once: `split: { maxShards, list,
 report }` on its command stage (upsert_stage). `list` prints one test file per line; `report` is the

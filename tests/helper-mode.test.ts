@@ -233,9 +233,6 @@ describe("helper mode", () => {
     expect(posts).toBe(1);
   });
 
-  it("an older ReviewBot's report answer without adminKey still parses", () => {
-    expect(heartbeatResponseSchema.parse({ version: "1", image: "x", paused: false }).adminKey).toBe("");
-  });
 
   it("a helper keeps the stages on their way from each report, replacing the last list", async () => {
     const f = files();
@@ -299,7 +296,8 @@ describe("helper mode in the admin API", () => {
   it("in helper mode it reports the helper and leaves it on request", async () => {
     const { a } = admin();
     let left = 0;
-    const status: HelperRuntimeStatus = { server: KEY.server, paired: true, id: "abcdefabcdef", state: "busy", paused: false, version: "1", wanted: "1", error: "", refused: false, adminKey: "", capacity: 2, running: [{ repo: "o/r", number: 4, stage: "Tests", startedAt: 1 }], coming: [] };
+    const status: HelperRuntimeStatus = { server: KEY.server, paired: true, id: "abcdefabcdef", state: "busy", paused: false, version: "1", wanted: "1", error: "", refused: false,
+      capacity: 2, running: [{ repo: "o/r", number: 4, stage: "Tests", startedAt: 1 }], coming: [] };
     a.attachHelperMode({ status: () => status, leave: () => left++ });
     expect(a.helperMode()).toMatchObject({ on: true, paired: true, running: [{ stage: "Tests" }] });
     expect(a.helperModeStatus()?.running.length).toBe(1);
